@@ -153,13 +153,16 @@ enum fullness_group {
 };
 
 enum zs_stat_type {
-	OBJ_ALLOCATED = NR_ZS_FULLNESS,
+	OBJ_ALLOCATED,
 	OBJ_USED,
 	NR_ZS_STAT_TYPE,
 };
 
 struct zs_size_stat {
 	unsigned long objs[NR_ZS_STAT_TYPE];
+#ifdef CONFIG_ZSMALLOC_STAT
+	unsigned long fullness[NR_ZS_FULLNESS];
+#endif
 };
 
 #ifdef CONFIG_ZSMALLOC_STAT
@@ -518,25 +521,22 @@ static int get_size_class_index(int size)
 	return min_t(int, ZS_SIZE_CLASSES - 1, idx);
 }
 
-/* type can be of enum type zs_stat_type or fullness_group */
 static inline void zs_stat_inc(struct size_class *class,
 				int type, unsigned long cnt)
 {
 	class->stats.objs[type] += cnt;
 }
 
-/* type can be of enum type zs_stat_type or fullness_group */
 static inline void zs_stat_dec(struct size_class *class,
 				int type, unsigned long cnt)
 {
 	class->stats.objs[type] -= cnt;
 }
 
-/* type can be of enum type zs_stat_type or fullness_group */
 static inline unsigned long zs_stat_get(struct size_class *class,
 				int type)
 {
-	return class->stats.objs[type];
+	return READ_ONCE(class->stats.objs[type]);
 }
 
 #ifdef CONFIG_ZSMALLOC_STAT
@@ -584,8 +584,8 @@ static int zs_stats_size_show(struct seq_file *s, void *v)
 			   class->pages_per_zspage;
 		seq_printf(s, "%u %u", i, class->size);
 		for (fg = ZS_INUSE_10; fg <= ZS_FULL; fg++) {
-			totals[fg] += snapshot.objs[fg];
-			seq_printf(s, " %lu", snapshot.objs[fg]);
+			totals[fg] += snapshot.fullness[fg];
+			seq_printf(s, " %lu", snapshot.fullness[fg]);
 		}
 		seq_printf(s, " %lu %lu %lu %u %lu\n",
 			   snapshot.objs[OBJ_ALLOCATED], snapshot.objs[OBJ_USED],
@@ -655,7 +655,9 @@ static enum fullness_group get_fullness_group(struct size_class *class,
 static void insert_zspage(struct size_class *class, struct zspage *zspage,
 			  enum fullness_group fullness)
 {
-	zs_stat_inc(class, fullness, 1);
+#ifdef CONFIG_ZSMALLOC_STAT
+	class->stats.fullness[fullness]++;
+#endif
 	list_add(&zspage->list, &class->fullness_list[fullness]);
 }
 
@@ -671,7 +673,9 @@ static void remove_zspage(struct size_class *class,
 	VM_BUG_ON(is_zspage_isolated(zspage));
 
 	list_del_init(&zspage->list);
-	zs_stat_dec(class, fullness, 1);
+#ifdef CONFIG_ZSMALLOC_STAT
+	class->stats.fullness[fullness]--;
+#endif
 }
 
 static enum fullness_group fix_fullness_group(struct size_class *class,
@@ -2077,7 +2081,9 @@ static void async_free_zspage(struct work_struct *work)
 		VM_BUG_ON(fullness != ZS_EMPTY);
 		class = pool->size_class[class_idx];
 		spin_lock(&class->lock);
-		zs_stat_dec(class, ZS_EMPTY, 1);
+#ifdef CONFIG_ZSMALLOC_STAT
+		class->stats.fullness[ZS_EMPTY]--;
+#endif
 		account_free_zspage(pool, class);
 		spin_unlock(&class->lock);
 		release_zspage(pool, zspage);
