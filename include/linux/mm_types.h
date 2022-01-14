@@ -634,8 +634,7 @@ struct mm_struct {
 		 * moving a PROT_NONE or PROT_NUMA mapped page.
 		 */
 		atomic_t tlb_flush_pending;
-#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
-		/* See flush_tlb_batched_pending() */
+#if defined(CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH) && !defined(CONFIG_ARM64)
 		bool tlb_flush_batched;
 #endif
 		struct uprobes_state uprobes_state;
@@ -760,9 +759,26 @@ extern void tlb_gather_mmu(struct mmu_gather *tlb, struct mm_struct *mm);
 extern void tlb_gather_mmu_fullmm(struct mmu_gather *tlb, struct mm_struct *mm);
 extern void tlb_finish_mmu(struct mmu_gather *tlb);
 
+#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+struct mm_tlb_batch {
+	atomic_t pending;
+	atomic_t flushed;
+};
+
+/* Follow the dynamic cpumask to preserve the GKI layout. init_mm is static. */
+static inline struct mm_tlb_batch *mm_tlb_batch(struct mm_struct *mm)
+{
+	return (void *)((char *)mm + sizeof(*mm) + cpumask_size());
+}
+#endif
+
 static inline void init_tlb_flush_pending(struct mm_struct *mm)
 {
 	atomic_set(&mm->tlb_flush_pending, 0);
+#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+	atomic_set(&mm_tlb_batch(mm)->pending, 0);
+	atomic_set(&mm_tlb_batch(mm)->flushed, 0);
+#endif
 }
 
 static inline void inc_tlb_flush_pending(struct mm_struct *mm)

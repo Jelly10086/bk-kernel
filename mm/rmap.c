@@ -647,16 +647,19 @@ static void set_tlb_ubc_flush_pending(struct mm_struct *mm, bool writable,
 				      unsigned long address)
 {
 	struct tlbflush_unmap_batch *tlb_ubc = &current->tlb_ubc;
+	struct mm_tlb_batch *batch = mm_tlb_batch(mm);
+	unsigned int pending, flushed;
 
 	arch_tlbbatch_add_pending(&tlb_ubc->arch, mm, address);
 	tlb_ubc->flush_required = true;
 
-	/*
-	 * Ensure compiler does not re-order the setting of tlb_flush_batched
-	 * before the PTE is cleared.
-	 */
+	/* The architecture orders the PTE clear before publishing the batch. */
 	barrier();
-	mm->tlb_flush_batched = true;
+	atomic_inc(&batch->pending);
+	pending = atomic_read(&batch->pending);
+	flushed = atomic_read(&batch->flushed);
+	if (unlikely(pending - flushed > INT_MAX))
+		atomic_set_release(&batch->flushed, pending - 1);
 
 	/*
 	 * If the PTE was dirty then it's best to assume it's writable. The
@@ -673,7 +676,8 @@ static void set_tlb_ubc_flush_pending(struct mm_struct *mm, bool writable,
  */
 static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
 {
-	return (flags & TTU_BATCH_FLUSH) && arch_tlbbatch_should_defer(mm);
+	return (flags & TTU_BATCH_FLUSH) && mm != &init_mm &&
+		arch_tlbbatch_should_defer(mm);
 }
 
 /*
@@ -687,22 +691,26 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
  * if required. This will cost one additional flush per reclaim cycle paid
  * by the first operation at risk such as mprotect and mumap.
  *
- * This must be called under the PTL so that an access to tlb_flush_batched
- * that is potentially a "reclaim vs mprotect/munmap/etc" race will synchronise
- * via the PTL.
+ * The PTL serializes this check with unmap of the same PTE.
  */
 void flush_tlb_batched_pending(struct mm_struct *mm)
 {
-	if (data_race(mm->tlb_flush_batched)) {
-		arch_flush_tlb_batched_pending(mm);
+	struct mm_tlb_batch *batch;
+	int flushed, pending;
 
-		/*
-		 * Do not allow the compiler to re-order the clearing of
-		 * tlb_flush_batched before the tlb is flushed.
-		 */
-		barrier();
-		mm->tlb_flush_batched = false;
-	}
+	if (unlikely(mm == &init_mm))
+		return;
+
+	batch = mm_tlb_batch(mm);
+	/* Pair with advancing the flushed counter before pending wraps. */
+	flushed = atomic_read_acquire(&batch->flushed);
+	pending = atomic_read(&batch->pending);
+	if (pending == flushed)
+		return;
+
+	arch_flush_tlb_batched_pending(mm);
+	/* A racing flusher storing an older generation only adds a flush. */
+	atomic_set(&batch->flushed, pending);
 }
 #else
 static void set_tlb_ubc_flush_pending(struct mm_struct *mm, bool writable,
