@@ -139,6 +139,13 @@ void __sched wait_for_completion(struct completion *x)
 }
 EXPORT_SYMBOL(wait_for_completion);
 
+int __sched wait_for_completion_state(struct completion *x, unsigned int state)
+{
+	long ret = wait_for_common(x, MAX_SCHEDULE_TIMEOUT, state);
+
+	return ret < 0 ? ret : 0;
+}
+
 /**
  * wait_for_completion_timeout: - waits for completion of a task (w/timeout)
  * @x:  holds the state of this particular completion
