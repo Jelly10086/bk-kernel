@@ -27,12 +27,12 @@ extern unsigned int freeze_timeout_msecs;
  */
 static inline bool frozen(struct task_struct *p)
 {
-	return p->flags & PF_FROZEN;
+	return (READ_ONCE(p->__state) & TASK_FROZEN) || (p->flags & PF_FROZEN);
 }
 
 static inline bool frozen_or_skipped(struct task_struct *p)
 {
-	return p->flags & (PF_FROZEN | PF_FREEZER_SKIP);
+	return frozen(p) || (p->flags & PF_FREEZER_SKIP);
 }
 
 extern bool freezing_slow_path(struct task_struct *p);

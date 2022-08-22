@@ -106,6 +106,22 @@ static void fake_signal_wake_up(struct task_struct *p)
 	}
 }
 
+static int __set_task_frozen(struct task_struct *p, void *arg)
+{
+	unsigned int state = READ_ONCE(p->__state);
+
+	/* Stopped and traced tasks still use the 5.15 job-control protocol. */
+	if (p->on_rq || !(state & TASK_FREEZABLE))
+		return 0;
+	if (WARN_ON_ONCE(!(state & TASK_NORMAL)))
+		return 0;
+#ifdef CONFIG_LOCKDEP
+	WARN_ON_ONCE(debug_locks && p->lockdep_depth);
+#endif
+	WRITE_ONCE(p->__state, TASK_FROZEN);
+	return 1;
+}
+
 /**
  * freeze_task - send a freeze request to given task
  * @p: task to send the request to
@@ -134,7 +150,8 @@ bool freeze_task(struct task_struct *p)
 		return false;
 
 	spin_lock_irqsave(&freezer_lock, flags);
-	if (!freezing(p) || frozen(p)) {
+	if (!freezing(p) || frozen(p) ||
+	    task_call_func(p, __set_task_frozen, NULL)) {
 		spin_unlock_irqrestore(&freezer_lock, flags);
 		return false;
 	}
@@ -142,7 +159,7 @@ bool freeze_task(struct task_struct *p)
 	if (!(p->flags & PF_KTHREAD))
 		fake_signal_wake_up(p);
 	else
-		wake_up_state(p, TASK_INTERRUPTIBLE);
+		wake_up_state(p, TASK_NORMAL);
 
 	spin_unlock_irqrestore(&freezer_lock, flags);
 	return true;
@@ -154,6 +171,13 @@ void __thaw_task(struct task_struct *p)
 	const struct cpumask *mask = task_cpu_possible_mask(p);
 
 	spin_lock_irqsave(&freezer_lock, flags);
+	if (READ_ONCE(p->__state) & TASK_FROZEN) {
+		/* A legacy cgroup can remain frozen across a system thaw. */
+		if (!freezing(p))
+			wake_up_state(p, TASK_FROZEN);
+		goto unlock;
+	}
+
 	/*
 	 * Wake up frozen tasks. On asymmetric systems where tasks cannot
 	 * run on all CPUs, ttwu() may have deferred a wakeup generated
@@ -162,6 +186,7 @@ void __thaw_task(struct task_struct *p)
 	 */
 	if (frozen(p) || (frozen_or_skipped(p) && mask != cpu_possible_mask))
 		wake_up_process(p);
+unlock:
 	spin_unlock_irqrestore(&freezer_lock, flags);
 }
 

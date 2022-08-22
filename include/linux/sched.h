@@ -100,7 +100,9 @@ struct task_group;
 #define TASK_NEW			0x0800
 /* RT specific auxilliary flag to mark RT lock waiters */
 #define TASK_RTLOCK_WAIT		0x1000
-#define TASK_STATE_MAX			0x2000
+#define TASK_FREEZABLE			0x2000
+#define TASK_FROZEN			0x8000
+#define TASK_STATE_MAX			0x10000
 
 /* Convenience macros for the sake of set_current_state: */
 #define TASK_KILLABLE			(TASK_WAKEKILL | TASK_UNINTERRUPTIBLE)
@@ -1680,7 +1682,7 @@ static inline unsigned int task_state_index(struct task_struct *tsk)
 	 * to userspace, we can make this appear as if the task has gone through
 	 * a regular rt_mutex_lock() call.
 	 */
-	if (tsk_state == TASK_RTLOCK_WAIT)
+	if (tsk_state & (TASK_RTLOCK_WAIT | TASK_FROZEN))
 		state = TASK_UNINTERRUPTIBLE;
 
 	return fls(state);

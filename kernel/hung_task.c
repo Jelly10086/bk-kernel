@@ -97,7 +97,7 @@ static void check_hung_task(struct task_struct *t, unsigned long timeout)
 	 * Ensure the task is not frozen.
 	 * Also, skip vfork and any other user process that freezer should skip.
 	 */
-	if (unlikely(frozen_or_skipped(t)))
+	if (unlikely(frozen_or_skipped(t) || (READ_ONCE(t->__state) & TASK_FREEZABLE)))
 		return;
 
 	/*
