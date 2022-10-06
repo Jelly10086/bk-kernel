@@ -7074,10 +7074,10 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	target_cap = boosted ? 0 : ULONG_MAX;
 
 	for (; pd; pd = pd->next) {
-		unsigned long cur_delta, spare_cap, max_spare_cap = 0;
+		unsigned long cur_delta, spare_cap;
+		long prev_spare_cap = -1, max_spare_cap = -1;
 		unsigned long rq_util_min, rq_util_max;
 		unsigned long util_min, util_max;
-		bool compute_prev_delta = false;
 		unsigned long base_energy_pd;
 		int max_spare_cap_cpu = -1;
 
@@ -7121,8 +7121,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 			if (!latency_sensitive && cpu == prev_cpu) {
 				/* Always use prev_cpu as a candidate. */
-				compute_prev_delta = true;
-			} else if (spare_cap > max_spare_cap) {
+				prev_spare_cap = spare_cap;
+			} else if ((long)spare_cap > max_spare_cap) {
 				/*
 				 * Find the CPU with the maximum spare capacity
 				 * in the performance domain.
@@ -7155,7 +7155,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 			}
 		}
 
-		if (!latency_sensitive && max_spare_cap_cpu < 0 && !compute_prev_delta)
+		if (latency_sensitive || (max_spare_cap_cpu < 0 && prev_spare_cap < 0))
 			continue;
 
 		/* Compute the 'base' energy of the pd, without @p */
@@ -7163,7 +7163,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		base_energy += base_energy_pd;
 
 		/* Evaluate the energy impact of using prev_cpu. */
-		if (compute_prev_delta) {
+		if (prev_spare_cap >= 0) {
 			prev_delta = compute_energy(p, prev_cpu, pd);
 			if (prev_delta < base_energy_pd)
 				goto unlock;
@@ -7172,7 +7172,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		}
 
 		/* Evaluate the energy impact of using max_spare_cap_cpu. */
-		if (max_spare_cap_cpu >= 0) {
+		if (max_spare_cap > prev_spare_cap) {
 			cur_delta = compute_energy(p, max_spare_cap_cpu, pd);
 			if (cur_delta < base_energy_pd)
 				goto unlock;
