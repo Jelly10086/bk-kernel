@@ -4288,6 +4288,41 @@ out:
 	return success;
 }
 
+static bool __task_needs_rq_lock(struct task_struct *p)
+{
+	unsigned int state = READ_ONCE(p->__state);
+
+	if (state == TASK_RUNNING || state == TASK_WAKING)
+		return true;
+
+	/* Match try_to_wake_up() ordering against schedule and wake lists. */
+	smp_rmb();
+	if (READ_ONCE(p->on_rq))
+		return true;
+#ifdef CONFIG_SMP
+	smp_rmb();
+	smp_cond_load_acquire(&p->on_cpu, !VAL);
+#endif
+	return false;
+}
+
+/* The callback may run with the runqueue locked and must not sleep. */
+int task_call_func(struct task_struct *p, task_call_f func, void *arg)
+{
+	struct rq *rq = NULL;
+	struct rq_flags rf;
+	int ret;
+
+	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
+	if (__task_needs_rq_lock(p))
+		rq = __task_rq_lock(p, &rf);
+	ret = func(p, arg);
+	if (rq)
+		rq_unlock(rq, &rf);
+	raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
+	return ret;
+}
+
 /**
  * try_invoke_on_locked_down_task - Invoke a function on task in fixed state
  * @p: Process for which the function is to be invoked, can be @current.
