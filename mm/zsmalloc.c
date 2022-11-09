@@ -524,6 +524,17 @@ static int get_size_class_index(int size)
 	return min_t(int, ZS_SIZE_CLASSES - 1, idx);
 }
 
+static struct size_class *lookup_size_class(struct zs_pool *pool, size_t size)
+{
+	return pool->size_class[get_size_class_index(size + ZS_HANDLE_SIZE)];
+}
+
+unsigned int zs_lookup_class_index(struct zs_pool *pool, unsigned int size)
+{
+	return lookup_size_class(pool, size)->index;
+}
+EXPORT_SYMBOL_GPL(zs_lookup_class_index);
+
 static inline void zs_stat_inc(struct size_class *class,
 				int type, unsigned long cnt)
 {
@@ -1424,9 +1435,7 @@ unsigned long zs_malloc(struct zs_pool *pool, size_t size, gfp_t gfp)
 	if (!handle)
 		return 0;
 
-	/* extra space in chunk to keep the handle */
-	size += ZS_HANDLE_SIZE;
-	class = pool->size_class[get_size_class_index(size)];
+	class = lookup_size_class(pool, size);
 
 	spin_lock(&class->lock);
 	zspage = find_get_zspage(class);
