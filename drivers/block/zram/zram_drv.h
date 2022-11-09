@@ -45,6 +45,12 @@ enum zram_pageflags {
 	__NR_ZRAM_PAGEFLAGS,
 };
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
+#define ZRAM_MAX_COMPS 4
+#else
+#define ZRAM_MAX_COMPS 1
+#endif
+
 #define ZRAM_IDLE_MAX 10
 #define ZRAM_IDLE_MASK GENMASK(__NR_ZRAM_PAGEFLAGS + 3, __NR_ZRAM_PAGEFLAGS)
 
@@ -94,7 +100,7 @@ struct zram_stats {
 struct zram {
 	struct zram_table_entry *table;
 	struct zs_pool *mem_pool;
-	struct zcomp *comp;
+	struct zcomp *comps[ZRAM_MAX_COMPS];
 	struct gendisk *disk;
 	/* Prevent concurrent execution of device init */
 	struct rw_semaphore init_lock;
@@ -117,7 +123,7 @@ struct zram {
 	 * we can store in a disk.
 	 */
 	u64 disksize;	/* bytes */
-	struct zcomp_params params;
+	struct zcomp_params params[ZRAM_MAX_COMPS];
 	/*
 	 * zram is claimed so open request will be failed
 	 */

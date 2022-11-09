@@ -1343,39 +1343,111 @@ static ssize_t comp_algorithm_show(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 
 	down_read(&zram->init_lock);
-	sz = zcomp_available_show(zram->params.name, buf);
+	sz = zcomp_available_show(zram->params[0].name, buf);
 	up_read(&zram->init_lock);
 
 	return sz;
 }
 
-static ssize_t comp_algorithm_store(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t len)
+static int set_algorithm(struct zram *zram, int prio, const char *name)
 {
-	struct zram *zram = dev_to_zram(dev);
-	char compressor[ARRAY_SIZE(zram->params.name)];
+	struct zcomp_params *params = &zram->params[prio];
+	int ret = 0;
 
-	if (strscpy(compressor, buf, sizeof(compressor)) < 0 ||
-	    strnlen(buf, len) != len)
-		return -EINVAL;
-	strim(compressor);
-	if (!*compressor || !zcomp_available_algorithm(compressor))
+	if (!*name || strlen(name) >= sizeof(params->name) ||
+	    !zcomp_available_algorithm(name))
 		return -EINVAL;
 
 	down_write(&zram->init_lock);
 	if (init_done(zram)) {
-		up_write(&zram->init_lock);
-		pr_info("Can't change algorithm for initialized device\n");
-		return -EBUSY;
-	}
-
-	if (strcmp(zram->params.name, compressor)) {
-		zcomp_reset_params(&zram->params);
-		strscpy(zram->params.name, compressor, sizeof(zram->params.name));
+		ret = -EBUSY;
+	} else if (strcmp(params->name, name)) {
+		zcomp_reset_params(params);
+		strscpy(params->name, name, sizeof(params->name));
 	}
 	up_write(&zram->init_lock);
+	return ret;
+}
+
+static ssize_t comp_algorithm_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	char compressor[CRYPTO_MAX_ALG_NAME + 1];
+	int ret;
+
+	if (strscpy(compressor, buf, sizeof(compressor)) < 0 ||
+	    strnlen(buf, len) != len)
+		return -EINVAL;
+	ret = set_algorithm(dev_to_zram(dev), 0, strim(compressor));
+	return ret ?: len;
+}
+
+static int find_algorithm(struct zram *zram, int first, int prio, const char *algo)
+{
+	int i;
+
+	if (prio < 0 && !algo)
+		prio = first;
+	for (i = first; i < ZRAM_MAX_COMPS; i++) {
+		const char *name = zram->params[i].name;
+
+		if (*name && (prio < 0 || i == prio) && (!algo || !strcmp(algo, name)))
+			return i;
+	}
+	return -EINVAL;
+}
+
+#ifdef CONFIG_ZRAM_MULTI_COMP
+static ssize_t recomp_algorithm_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	ssize_t len = 0;
+	int i;
+
+	down_read(&zram->init_lock);
+	for (i = 1; i < ZRAM_MAX_COMPS; i++) {
+		if (zram->params[i].name[0])
+			len += sysfs_emit_at(buf, len, "#%d: %s\n", i, zram->params[i].name);
+	}
+	up_read(&zram->init_lock);
 	return len;
 }
+
+static ssize_t recomp_algorithm_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	char *input, *args, *token, *algo = NULL;
+	int prio = -1, ret = -EINVAL;
+
+	if (strnlen(buf, len) != len)
+		return -EINVAL;
+	input = kstrdup(buf, GFP_KERNEL);
+	if (!input)
+		return -ENOMEM;
+
+	args = strim(input);
+	while ((token = strsep(&args, " \t"))) {
+		if (!*token)
+			continue;
+		if (str_has_prefix(token, "algo=") && !algo) {
+			algo = token + strlen("algo=");
+		} else if (str_has_prefix(token, "priority=") && prio < 0) {
+			if (kstrtoint(token + strlen("priority="), 10, &prio) ||
+			    prio < 1 || prio >= ZRAM_MAX_COMPS)
+				goto out;
+		} else {
+			goto out;
+		}
+	}
+	if (algo)
+		ret = set_algorithm(dev_to_zram(dev), prio < 0 ? 1 : prio, algo);
+out:
+	kfree(input);
+	return ret ?: len;
+}
+static DEVICE_ATTR_RW(recomp_algorithm);
+#endif
 
 static ssize_t algorithm_params_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
@@ -1406,7 +1478,8 @@ static ssize_t algorithm_params_store(struct device *dev,
 		} else if (!strcmp(token, "algo") && !algo) {
 			algo = value;
 		} else if (!strcmp(token, "priority") && priority < 0) {
-			if (kstrtoint(value, 10, &priority) || priority != 0)
+			if (kstrtoint(value, 10, &priority) || priority < 0 ||
+			    priority >= ZRAM_MAX_COMPS)
 				goto out;
 		} else {
 			goto out;
@@ -1426,10 +1499,11 @@ static ssize_t algorithm_params_store(struct device *dev,
 	}
 
 	down_write(&zram->init_lock);
+	priority = find_algorithm(zram, 0, priority, algo);
 	if (init_done(zram))
 		ret = -EBUSY;
-	else if (!algo || !strcmp(zram->params.name, algo))
-		ret = zcomp_configure(&zram->params, level, dict, size);
+	else if (priority >= 0)
+		ret = zcomp_configure(&zram->params[priority], level, dict, size);
 	up_write(&zram->init_lock);
 out:
 	if (ret)
@@ -1685,7 +1759,7 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 		copy_highpage(page, sg_page(sg));
 		ret = 0;
 	} else {
-		ret = zcomp_decompress(zram->comp, sg, size, page);
+		ret = zcomp_decompress(zram->comps[0], sg, size, page);
 	}
 	zs_obj_read_sg_end(zram->mem_pool, handle);
 	zram_slot_unlock(zram, index);
@@ -1748,7 +1822,7 @@ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 	}
 	kunmap_atomic(mem);
 
-	zstrm = zcomp_stream_get(zram->comp);
+	zstrm = zcomp_stream_get(zram->comps[0]);
 	src = kmap_local_page(page);
 	ret = zcomp_compress(zstrm, src, &comp_len);
 	kunmap_local(src);
@@ -2072,12 +2146,24 @@ out:
 	return ret;
 }
 
+static void destroy_compressors(struct zram *zram)
+{
+	int i;
+
+	for (i = 0; i < ZRAM_MAX_COMPS; i++) {
+		if (zram->comps[i]) {
+			zcomp_destroy(zram->comps[i]);
+			zram->comps[i] = NULL;
+		}
+	}
+}
+
 static void zram_reset_device(struct zram *zram)
 {
 #ifdef CONFIG_ZRAM_SHENG
 	struct zram_lifetime *life;
 #endif
-	struct zcomp *comp;
+	int i;
 	u64 disksize;
 
 	down_write(&zram->init_lock);
@@ -2087,7 +2173,6 @@ static void zram_reset_device(struct zram *zram)
 	if (!init_done(zram))
 		goto reset_params;
 
-	comp = zram->comp;
 	disksize = zram->disksize;
 	zram->disksize = 0;
 
@@ -2102,16 +2187,16 @@ static void zram_reset_device(struct zram *zram)
 	/* Keep reinitialization out until the old table has been released. */
 	zram_meta_free(zram, disksize);
 	memset(&zram->stats, 0, sizeof(zram->stats));
-	zcomp_destroy(comp);
-	zram->comp = NULL;
+	destroy_compressors(zram);
 reset_params:
 #ifdef CONFIG_ZRAM_WRITEBACK
 	zram->wb_limit_enable = false;
 	zram->bd_wb_limit = 0;
 	zram->nr_pages = 0;
 #endif
-	zcomp_reset_params(&zram->params);
-	strscpy(zram->params.name, default_compressor, sizeof(zram->params.name));
+	for (i = 0; i < ZRAM_MAX_COMPS; i++)
+		zcomp_reset_params(&zram->params[i]);
+	strscpy(zram->params[0].name, default_compressor, sizeof(zram->params[0].name));
 	reset_bdev(zram);
 	up_write(&zram->init_lock);
 }
@@ -2120,7 +2205,7 @@ static ssize_t disksize_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
 	u64 disksize;
-	struct zcomp *comp;
+	int i;
 	struct zram *zram = dev_to_zram(dev);
 #ifdef CONFIG_ZRAM_SHENG
 	static const u32 seconds[] = { 60, 120, 180, 300, 600 };
@@ -2149,18 +2234,22 @@ static ssize_t disksize_store(struct device *dev,
 		goto out_unlock;
 	}
 
-	comp = zcomp_create(&zram->params, false);
-	if (IS_ERR(comp)) {
-		pr_err("Cannot initialise %s compressing backend\n",
-				zram->params.name);
-		err = PTR_ERR(comp);
-		goto out_free_meta;
+	for (i = 0; i < ZRAM_MAX_COMPS; i++) {
+		struct zcomp *comp;
+
+		if (!zram->params[i].name[0])
+			continue;
+		comp = zcomp_create(&zram->params[i], i != 0);
+		if (IS_ERR(comp)) {
+			err = PTR_ERR(comp);
+			goto out_free_meta;
+		}
+		zram->comps[i] = comp;
 	}
 
 #ifdef CONFIG_ZRAM_SHENG
 	life = kzalloc(sizeof(*life), GFP_KERNEL);
 	if (!life) {
-		zcomp_destroy(comp);
 		err = -ENOMEM;
 		goto out_free_meta;
 	}
@@ -2170,7 +2259,6 @@ static ssize_t disksize_store(struct device *dev,
 	zram->first_sample = 0;
 	zram->last_sample = 0;
 #endif
-	zram->comp = comp;
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
 	up_write(&zram->init_lock);
@@ -2178,6 +2266,7 @@ static ssize_t disksize_store(struct device *dev,
 	return len;
 
 out_free_meta:
+	destroy_compressors(zram);
 	zram_meta_free(zram, disksize);
 out_unlock:
 	up_write(&zram->init_lock);
@@ -2293,6 +2382,9 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_max_comp_streams.attr,
 	&dev_attr_comp_algorithm.attr,
 	&dev_attr_algorithm_params.attr,
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	&dev_attr_recomp_algorithm.attr,
+#endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_backing_dev.attr,
 	&dev_attr_writeback.attr,
@@ -2391,7 +2483,7 @@ static int zram_add(void)
 		blk_queue_max_write_zeroes_sectors(zram->disk->queue, UINT_MAX);
 
 	blk_queue_flag_set(QUEUE_FLAG_STABLE_WRITES, zram->disk->queue);
-	strscpy(zram->params.name, default_compressor, sizeof(zram->params.name));
+	strscpy(zram->params[0].name, default_compressor, sizeof(zram->params[0].name));
 	device_add_disk(NULL, zram->disk, zram_disk_attr_groups);
 
 	zram_debugfs_register(zram);

@@ -75,6 +75,14 @@ config ZRAM_SHENG
 	  Enable ExtM idle generations, page lifetime counters and writeback
 	  controls used by HyperOS.
 
+config ZRAM_MULTI_COMP
+	bool "Secondary compressors for zram"
+	depends on ZRAM && 64BIT
+	default y if ZRAM_SHENG
+	help
+	  Allow up to three optional compressors for post-processing
+	  pages already stored in zram.
+
 config ZRAM_BACKEND_LZ4HC
 	bool "LZ4HC compression with optional dictionaries"
 	depends on ZRAM && CRYPTO_LZ4
