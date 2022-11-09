@@ -47,6 +47,7 @@ enum zram_pageflags {
 
 #ifdef CONFIG_ZRAM_MULTI_COMP
 #define ZRAM_MAX_COMPS 4
+#define ZRAM_PRIO_MASK GENMASK(__NR_ZRAM_PAGEFLAGS + 5, __NR_ZRAM_PAGEFLAGS + 4)
 #else
 #define ZRAM_MAX_COMPS 1
 #endif
