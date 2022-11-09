@@ -830,6 +830,22 @@ static ssize_t writeback_limit_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "%llu\n", val);
 }
 
+static void zram_put_read(struct zram *zram)
+{
+	if (refcount_dec_and_test(&zram->read_refs))
+		complete(&zram->reads_done);
+}
+
+static void drain_backing_reads(struct zram *zram)
+{
+	if (!zram->read_wq)
+		return;
+	zram_put_read(zram);
+	wait_for_completion(&zram->reads_done);
+	destroy_workqueue(zram->read_wq);
+	zram->read_wq = NULL;
+}
+
 static void reset_bdev(struct zram *zram)
 {
 	struct block_device *bdev;
@@ -837,6 +853,7 @@ static void reset_bdev(struct zram *zram)
 	if (!zram->backing_dev)
 		return;
 
+	drain_backing_reads(zram);
 	bdev = zram->bdev;
 	blkdev_put(bdev, FMODE_READ|FMODE_WRITE|FMODE_EXCL);
 	/* hope filp_close flush all of IO */
@@ -884,6 +901,7 @@ static ssize_t backing_dev_store(struct device *dev,
 	char *file_name;
 	size_t sz;
 	struct file *backing_dev = NULL;
+	struct workqueue_struct *wq;
 	struct inode *inode;
 	struct address_space *mapping;
 	size_t bitmap_sz;
@@ -947,8 +965,16 @@ static ssize_t backing_dev_store(struct device *dev,
 		goto out;
 	}
 
-	reset_bdev(zram);
+	wq = alloc_workqueue("zram_read", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!wq) {
+		err = -ENOMEM;
+		goto out;
+	}
 
+	reset_bdev(zram);
+	init_completion(&zram->reads_done);
+	refcount_set(&zram->read_refs, 1);
+	zram->read_wq = wq;
 	zram->bdev = bdev;
 	zram->backing_dev = backing_dev;
 	zram->bitmap = bitmap;
@@ -1034,25 +1060,36 @@ struct zram_read {
 	struct zram_backing *entry;
 	struct bio *parent;
 	struct bio *bio;
+	struct page *page;
 	struct work_struct work;
 };
 
-static void zram_read_end_io(struct bio *bio)
+static void zram_finish_read(struct zram_read *read, blk_status_t status)
 {
-	struct zram_read *read = bio->bi_private;
+	struct zram *zram = read->zram;
 	struct bio *parent = read->parent;
-	blk_status_t status = bio->bi_status;
+	struct page *page = read->page;
 
-	zram_put_backing(read->zram, read->entry);
+	if (status)
+		atomic64_inc(&zram->stats.failed_reads);
+	else
+		flush_dcache_page(page);
+	bio_put(read->bio);
+	zram_put_backing(zram, read->entry);
 	kfree(read);
+	zram_put_read(zram);
 	if (parent) {
 		if (status && !parent->bi_status)
 			parent->bi_status = status;
 		bio_endio(parent);
 	} else {
-		page_endio(bio_first_page_all(bio), false, blk_status_to_errno(status));
+		page_endio(page, false, blk_status_to_errno(status));
 	}
-	bio_put(bio);
+}
+
+static void zram_read_end_io(struct bio *bio)
+{
+	zram_finish_read(bio->bi_private, bio->bi_status);
 }
 
 /* A nested synchronous submission must run outside the parent bio list. */
@@ -1086,18 +1123,19 @@ static int zram_read_backing(struct zram *zram, struct zram_backing *entry,
 	}
 
 	read->bio = bio;
+	read->zram = zram;
+	read->entry = entry;
+	read->parent = parent;
+	read->page = page;
 	atomic64_inc(&zram->stats.bd_reads);
 	if (sync) {
 		INIT_WORK(&read->work, zram_sync_read);
-		queue_work(system_unbound_wq, &read->work);
+		queue_work(zram->read_wq, &read->work);
 		flush_work(&read->work);
 		ret = blk_status_to_errno(bio->bi_status);
 		goto put_bio;
 	}
 
-	read->zram = zram;
-	read->entry = entry;
-	read->parent = parent;
 	bio->bi_private = read;
 	bio->bi_end_io = zram_read_end_io;
 	if (parent)
@@ -1111,6 +1149,7 @@ free_read:
 	kfree(read);
 put_entry:
 	zram_put_backing(zram, entry);
+	zram_put_read(zram);
 	return ret;
 }
 
@@ -1365,6 +1404,7 @@ unlock:
 
 #else
 static inline void reset_bdev(struct zram *zram) {}
+static inline void drain_backing_reads(struct zram *zram) {}
 #endif
 
 static void zram_accessed(struct zram *zram, u32 index)
@@ -1919,6 +1959,7 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 	if (zram_test_flag(zram, index, ZRAM_WB)) {
 		struct zram_backing *entry = zram->table[index].backing;
 
+		refcount_inc(&zram->read_refs);
 		refcount_inc(&entry->refs);
 		zram_slot_unlock(zram, index);
 		return zram_read_backing(zram, entry, page, bio, partial_io);
@@ -2334,7 +2375,8 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 	if (!op_is_write(op)) {
 		atomic64_inc(&zram->stats.num_reads);
 		ret = zram_bvec_read(zram, bvec, index, offset, bio);
-		flush_dcache_page(bvec->bv_page);
+		if (!ret)
+			flush_dcache_page(bvec->bv_page);
 	} else {
 		atomic64_inc(&zram->stats.num_writes);
 		ret = zram_bvec_write(zram, bvec, index, offset, bio);
@@ -2526,7 +2568,8 @@ static void zram_reset_device(struct zram *zram)
 				   lockdep_is_held(&zram->init_lock));
 	kfree_rcu(life, rcu);
 #endif
-	/* Keep reinitialization out until the old table has been released. */
+	/* End-I/O may still need a backing block or a decoder. */
+	drain_backing_reads(zram);
 	zram_meta_free(zram, disksize);
 	memset(&zram->stats, 0, sizeof(zram->stats));
 	destroy_compressors(zram);

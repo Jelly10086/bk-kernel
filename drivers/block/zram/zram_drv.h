@@ -133,6 +133,9 @@ struct zram {
 	bool claim; /* Protected by disk->open_mutex */
 #ifdef CONFIG_ZRAM_WRITEBACK
 	struct file *backing_dev;
+	struct workqueue_struct *read_wq;
+	refcount_t read_refs;
+	struct completion reads_done;
 	spinlock_t wb_limit_lock;
 	bool wb_limit_enable;
 	u32 wb_batch_size;
