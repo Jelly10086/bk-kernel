@@ -55,6 +55,7 @@ struct zram_table_entry {
 	union {
 		unsigned long handle;
 		unsigned long element;
+		struct zram_backing *backing;
 	};
 	unsigned long flags;
 #if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
