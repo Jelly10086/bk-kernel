@@ -114,7 +114,7 @@
 #define OBJ_INDEX_BITS	(BITS_PER_LONG - _PFN_BITS - OBJ_TAG_BITS)
 #define OBJ_INDEX_MASK	((_AC(1, UL) << OBJ_INDEX_BITS) - 1)
 
-#define FULLNESS_BITS	2
+#define FULLNESS_BITS	4
 #define CLASS_BITS	8
 #define ISOLATED_BITS	5
 #define MAGIC_VAL_BITS	8
@@ -146,18 +146,14 @@
 
 enum fullness_group {
 	ZS_EMPTY,
-	ZS_ALMOST_EMPTY,
-	ZS_ALMOST_FULL,
+	ZS_INUSE_10,
+	ZS_INUSE_99 = 10,
 	ZS_FULL,
 	NR_ZS_FULLNESS,
 };
 
 enum zs_stat_type {
-	CLASS_EMPTY,
-	CLASS_ALMOST_EMPTY,
-	CLASS_ALMOST_FULL,
-	CLASS_FULL,
-	OBJ_ALLOCATED,
+	OBJ_ALLOCATED = NR_ZS_FULLNESS,
 	OBJ_USED,
 	NR_ZS_STAT_TYPE,
 };
@@ -174,21 +170,6 @@ static struct dentry *zs_stat_root;
 static struct vfsmount *zsmalloc_mnt;
 #endif
 
-/*
- * We assign a page to ZS_ALMOST_EMPTY fullness group when:
- *	n <= N / f, where
- * n = number of allocated objects
- * N = total number of objects zspage can store
- * f = fullness_threshold_frac
- *
- * Similarly, we assign zspage to:
- *	ZS_ALMOST_FULL	when n > N / f
- *	ZS_EMPTY	when n == 0
- *	ZS_FULL		when n == N
- *
- * (see: fix_fullness_group())
- */
-static const int fullness_threshold_frac = 4;
 static size_t huge_class_size;
 
 struct size_class {
@@ -579,59 +560,45 @@ static unsigned long zs_can_compact(struct size_class *class);
 
 static int zs_stats_size_show(struct seq_file *s, void *v)
 {
-	int i;
 	struct zs_pool *pool = s->private;
-	struct size_class *class;
-	int objs_per_zspage;
-	unsigned long class_almost_full, class_almost_empty;
-	unsigned long obj_allocated, obj_used, pages_used, freeable;
-	unsigned long total_class_almost_full = 0, total_class_almost_empty = 0;
-	unsigned long total_objs = 0, total_used_objs = 0, total_pages = 0;
-	unsigned long total_freeable = 0;
+	unsigned long totals[NR_ZS_FULLNESS] = {};
+	unsigned long allocated = 0, used = 0, pages = 0, freeable = 0;
+	int i, fg;
 
-	seq_printf(s, " %5s %5s %11s %12s %13s %10s %10s %16s %8s\n",
-			"class", "size", "almost_full", "almost_empty",
-			"obj_allocated", "obj_used", "pages_used",
-			"pages_per_zspage", "freeable");
-
+	seq_puts(s, "class size 10% 20% 30% 40% 50% 60% 70% 80% 90% 99% 100% "
+		 "obj_allocated obj_used pages_used pages_per_zspage freeable\n");
 	for (i = 0; i < ZS_SIZE_CLASSES; i++) {
-		class = pool->size_class[i];
+		struct size_class *class = pool->size_class[i];
+		struct zs_size_stat snapshot;
+		unsigned long nr_pages, nr_free;
 
 		if (class->index != i)
 			continue;
 
 		spin_lock(&class->lock);
-		class_almost_full = zs_stat_get(class, CLASS_ALMOST_FULL);
-		class_almost_empty = zs_stat_get(class, CLASS_ALMOST_EMPTY);
-		obj_allocated = zs_stat_get(class, OBJ_ALLOCATED);
-		obj_used = zs_stat_get(class, OBJ_USED);
-		freeable = zs_can_compact(class);
+		snapshot = class->stats;
+		nr_free = zs_can_compact(class);
 		spin_unlock(&class->lock);
 
-		objs_per_zspage = class->objs_per_zspage;
-		pages_used = obj_allocated / objs_per_zspage *
-				class->pages_per_zspage;
-
-		seq_printf(s, " %5u %5u %11lu %12lu %13lu"
-				" %10lu %10lu %16d %8lu\n",
-			i, class->size, class_almost_full, class_almost_empty,
-			obj_allocated, obj_used, pages_used,
-			class->pages_per_zspage, freeable);
-
-		total_class_almost_full += class_almost_full;
-		total_class_almost_empty += class_almost_empty;
-		total_objs += obj_allocated;
-		total_used_objs += obj_used;
-		total_pages += pages_used;
-		total_freeable += freeable;
+		nr_pages = snapshot.objs[OBJ_ALLOCATED] / class->objs_per_zspage *
+			   class->pages_per_zspage;
+		seq_printf(s, "%u %u", i, class->size);
+		for (fg = ZS_INUSE_10; fg <= ZS_FULL; fg++) {
+			totals[fg] += snapshot.objs[fg];
+			seq_printf(s, " %lu", snapshot.objs[fg]);
+		}
+		seq_printf(s, " %lu %lu %lu %u %lu\n",
+			   snapshot.objs[OBJ_ALLOCATED], snapshot.objs[OBJ_USED],
+			   nr_pages, class->pages_per_zspage, nr_free);
+		allocated += snapshot.objs[OBJ_ALLOCATED];
+		used += snapshot.objs[OBJ_USED];
+		pages += nr_pages;
+		freeable += nr_free;
 	}
-
-	seq_puts(s, "\n");
-	seq_printf(s, " %5s %5s %11lu %12lu %13lu %10lu %10lu %16s %8lu\n",
-			"Total", "", total_class_almost_full,
-			total_class_almost_empty, total_objs,
-			total_used_objs, total_pages, "", total_freeable);
-
+	seq_puts(s, "Total -");
+	for (fg = ZS_INUSE_10; fg <= ZS_FULL; fg++)
+		seq_printf(s, " %lu", totals[fg]);
+	seq_printf(s, " %lu %lu %lu - %lu\n", allocated, used, pages, freeable);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(zs_stats_size);
@@ -673,57 +640,23 @@ static inline void zs_pool_stat_destroy(struct zs_pool *pool)
 #endif
 
 
-/*
- * For each size class, zspages are divided into different groups
- * depending on how "full" they are. This was done so that we could
- * easily find empty or nearly empty zspages when we try to shrink
- * the pool (not yet implemented). This function returns fullness
- * status of the given page.
- */
 static enum fullness_group get_fullness_group(struct size_class *class,
 						struct zspage *zspage)
 {
-	int inuse, objs_per_zspage;
-	enum fullness_group fg;
+	unsigned int used = get_zspage_inuse(zspage);
 
-	inuse = get_zspage_inuse(zspage);
-	objs_per_zspage = class->objs_per_zspage;
-
-	if (inuse == 0)
-		fg = ZS_EMPTY;
-	else if (inuse == objs_per_zspage)
-		fg = ZS_FULL;
-	else if (inuse <= 3 * objs_per_zspage / fullness_threshold_frac)
-		fg = ZS_ALMOST_EMPTY;
-	else
-		fg = ZS_ALMOST_FULL;
-
-	return fg;
+	if (!used)
+		return ZS_EMPTY;
+	if (used == class->objs_per_zspage)
+		return ZS_FULL;
+	return DIV_ROUND_UP(used * 10, class->objs_per_zspage);
 }
 
-/*
- * Each size class maintains various freelists and zspages are assigned
- * to one of these freelists based on the number of live objects they
- * have. This functions inserts the given zspage into the freelist
- * identified by <class, fullness_group>.
- */
-static void insert_zspage(struct size_class *class,
-				struct zspage *zspage,
-				enum fullness_group fullness)
+static void insert_zspage(struct size_class *class, struct zspage *zspage,
+			  enum fullness_group fullness)
 {
-	struct zspage *head;
-
 	zs_stat_inc(class, fullness, 1);
-	head = list_first_entry_or_null(&class->fullness_list[fullness],
-					struct zspage, list);
-	/*
-	 * We want to see more ZS_FULL pages and less almost empty/full.
-	 * Put pages with higher ->inuse first.
-	 */
-	if (head && get_zspage_inuse(zspage) < get_zspage_inuse(head))
-		list_add(&zspage->list, &head->list);
-	else
-		list_add(&zspage->list, &class->fullness_list[fullness]);
+	list_add(&zspage->list, &class->fullness_list[fullness]);
 }
 
 /*
@@ -741,15 +674,6 @@ static void remove_zspage(struct size_class *class,
 	zs_stat_dec(class, fullness, 1);
 }
 
-/*
- * Each size class maintains zspages in different fullness groups depending
- * on the number of live objects they contain. When allocating or freeing
- * objects, the fullness status of the page can change, say, from ALMOST_FULL
- * to ALMOST_EMPTY when freeing an object. This function checks if such
- * a status change has occurred for the given page and accordingly moves the
- * page from the freelist of the old fullness group to that of the new
- * fullness group.
- */
 static enum fullness_group fix_fullness_group(struct size_class *class,
 						struct zspage *zspage)
 {
@@ -1087,7 +1011,7 @@ static struct zspage *find_get_zspage(struct size_class *class)
 	int i;
 	struct zspage *zspage;
 
-	for (i = ZS_ALMOST_FULL; i >= ZS_EMPTY; i--) {
+	for (i = ZS_INUSE_99; i >= ZS_EMPTY; i--) {
 		zspage = list_first_entry_or_null(&class->fullness_list[i],
 				struct zspage, list);
 		if (zspage)
@@ -1663,26 +1587,20 @@ static bool migrate_zspage(struct size_class *class, struct zspage *src,
 
 static struct zspage *isolate_zspage(struct size_class *class, bool source)
 {
-	int i;
-	struct zspage *zspage;
-	enum fullness_group fg[2] = {ZS_ALMOST_EMPTY, ZS_ALMOST_FULL};
+	int fg = source ? ZS_INUSE_10 : ZS_INUSE_99;
+	int step = source ? 1 : -1;
 
-	if (!source) {
-		fg[0] = ZS_ALMOST_FULL;
-		fg[1] = ZS_ALMOST_EMPTY;
-	}
+	for (; fg > ZS_EMPTY && fg < ZS_FULL; fg += step) {
+		struct zspage *zspage;
 
-	for (i = 0; i < 2; i++) {
-		zspage = list_first_entry_or_null(&class->fullness_list[fg[i]],
-							struct zspage, list);
+		zspage = list_first_entry_or_null(&class->fullness_list[fg],
+						  struct zspage, list);
 		if (zspage) {
-			VM_BUG_ON(is_zspage_isolated(zspage));
-			remove_zspage(class, zspage, fg[i]);
+			remove_zspage(class, zspage, fg);
 			return zspage;
 		}
 	}
-
-	return zspage;
+	return NULL;
 }
 
 /*
@@ -1870,10 +1788,7 @@ static bool zs_page_isolate(struct page *page, isolate_mode_t mode)
 	struct zspage *zspage;
 	struct address_space *mapping;
 
-	/*
-	 * Page is locked so zspage couldn't be destroyed. For detail, look at
-	 * lock_zspage in free_zspage.
-	 */
+	/* detach_zspage() cannot take all page locks during isolation. */
 	VM_BUG_ON_PAGE(!PageMovable(page), page);
 	VM_BUG_ON_PAGE(PageIsolated(page), page);
 
