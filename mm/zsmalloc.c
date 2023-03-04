@@ -1629,26 +1629,13 @@ static unsigned long find_alloced_obj(struct size_class *class,
 	return handle;
 }
 
-struct zs_compact_control {
-	/* Source spage for migration which could be a subpage of zspage */
-	struct page *s_page;
-	/* Destination page for migration which should be a first page
-	 * of zspage. */
-	struct page *d_page;
-	 /* Starting object index within @s_page which used for live object
-	  * in the subpage. */
-	int obj_idx;
-};
-
-static int migrate_zspage(struct zs_pool *pool, struct size_class *class,
-				struct zs_compact_control *cc)
+static bool migrate_zspage(struct size_class *class, struct zspage *src,
+			   struct zspage *dst)
 {
-	unsigned long used_obj, free_obj;
-	unsigned long handle;
-	struct page *s_page = cc->s_page;
-	struct page *d_page = cc->d_page;
-	int obj_idx = cc->obj_idx;
-	int ret = 0;
+	struct page *s_page = get_first_page(src);
+	unsigned long used_obj, free_obj, handle;
+	int obj_idx = 0;
+	bool moved = false;
 
 	while (1) {
 		handle = find_alloced_obj(class, s_page, &obj_idx);
@@ -1661,7 +1648,7 @@ static int migrate_zspage(struct zs_pool *pool, struct size_class *class,
 		}
 
 		used_obj = handle_to_obj(handle);
-		free_obj = obj_malloc(class, get_zspage(d_page), handle);
+		free_obj = obj_malloc(class, dst, handle);
 		zs_object_copy(class, free_obj, used_obj);
 		obj_idx++;
 		/*
@@ -1675,20 +1662,12 @@ static int migrate_zspage(struct zs_pool *pool, struct size_class *class,
 		unpin_tag(handle);
 		obj_free(class, used_obj);
 
-		if (zspage_full(class, get_zspage(d_page))) {
-			ret = -ENOMEM;
-			break;
-		}
-
-		if (zspage_empty(get_zspage(s_page)))
+		moved = true;
+		if (zspage_full(class, dst) || zspage_empty(src))
 			break;
 	}
 
-	/* Remember last position in this iteration */
-	cc->s_page = s_page;
-	cc->obj_idx = obj_idx;
-
-	return ret;
+	return moved;
 }
 
 static struct zspage *isolate_zspage(struct size_class *class, bool source)
@@ -2242,49 +2221,44 @@ static unsigned long zs_can_compact(struct size_class *class)
 static unsigned long __zs_compact(struct zs_pool *pool,
 				  struct size_class *class)
 {
-	struct zs_compact_control cc;
-	struct zspage *src_zspage;
-	struct zspage *dst_zspage = NULL;
+	struct zspage *dst = NULL;
 	unsigned long pages_freed = 0;
 
 	spin_lock(&class->lock);
-	while ((src_zspage = isolate_zspage(class, true))) {
+	while (zs_can_compact(class)) {
+		struct zspage *src;
+		bool moved;
 
-		if (!zs_can_compact(class))
-			break;
-
-		cc.obj_idx = 0;
-		cc.s_page = get_first_page(src_zspage);
-
-		while ((dst_zspage = isolate_zspage(class, false))) {
-			cc.d_page = get_first_page(dst_zspage);
-			/*
-			 * If there is no more space in dst_page, resched
-			 * and see if anyone had allocated another zspage.
-			 */
-			if (!migrate_zspage(pool, class, &cc))
+		if (!dst) {
+			dst = isolate_zspage(class, false);
+			if (!dst)
 				break;
-
-			putback_zspage(class, dst_zspage);
 		}
 
-		/* Stop if we couldn't find slot */
-		if (dst_zspage == NULL)
+		src = isolate_zspage(class, true);
+		if (!src)
 			break;
 
-		putback_zspage(class, dst_zspage);
-		if (putback_zspage(class, src_zspage) == ZS_EMPTY) {
-			free_zspage(pool, class, src_zspage);
+		moved = migrate_zspage(class, src, dst);
+		if (putback_zspage(class, src) == ZS_EMPTY) {
+			free_zspage(pool, class, src);
 			pages_freed += class->pages_per_zspage;
 		}
-		spin_unlock(&class->lock);
-		cond_resched();
-		spin_lock(&class->lock);
+
+		/* A pinned source can be selected again without making progress. */
+		if (!moved)
+			break;
+		if (zspage_full(class, dst) || spin_is_contended(&class->lock) ||
+		    need_resched()) {
+			putback_zspage(class, dst);
+			dst = NULL;
+			spin_unlock(&class->lock);
+			cond_resched();
+			spin_lock(&class->lock);
+		}
 	}
-
-	if (src_zspage)
-		putback_zspage(class, src_zspage);
-
+	if (dst)
+		putback_zspage(class, dst);
 	spin_unlock(&class->lock);
 
 	return pages_freed;
