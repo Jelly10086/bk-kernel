@@ -1203,12 +1203,17 @@ lazy_rcu_shrink_count(struct shrinker *shrink, struct shrink_control *sc)
 	int cpu;
 	unsigned long count = 0;
 
-	/* Snapshot count of all CPUs */
-	for_each_possible_cpu(cpu) {
+	/* Offload changes take barrier_mutex and can themselves enter reclaim. */
+	if (!cpumask_available(rcu_nocb_mask) ||
+	    !mutex_trylock(&rcu_state.barrier_mutex))
+		return 0;
+
+	for_each_cpu(cpu, rcu_nocb_mask) {
 		struct rcu_data *rdp = per_cpu_ptr(&rcu_data, cpu);
 
-		count +=  READ_ONCE(rdp->lazy_len);
+		count += READ_ONCE(rdp->lazy_len);
 	}
+	mutex_unlock(&rcu_state.barrier_mutex);
 
 	return count ? count : SHRINK_EMPTY;
 }
@@ -1220,11 +1225,18 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 	unsigned long flags;
 	unsigned long count = 0;
 
-	/* Snapshot count of all CPUs */
-	for_each_possible_cpu(cpu) {
-		struct rcu_data *rdp = per_cpu_ptr(&rcu_data, cpu);
-		int _count = READ_ONCE(rdp->lazy_len);
+	/* Offload changes take barrier_mutex and can themselves enter reclaim. */
+	if (!cpumask_available(rcu_nocb_mask) ||
+	    !mutex_trylock(&rcu_state.barrier_mutex))
+		return 0;
 
+	for_each_cpu(cpu, rcu_nocb_mask) {
+		struct rcu_data *rdp = per_cpu_ptr(&rcu_data, cpu);
+		long _count;
+
+		if (WARN_ON_ONCE(!rcu_rdp_is_offloaded(rdp)))
+			continue;
+		_count = READ_ONCE(rdp->lazy_len);
 		if (_count == 0)
 			continue;
 		rcu_nocb_lock_irqsave(rdp, flags);
@@ -1235,6 +1247,7 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 		if (count >= sc->nr_to_scan)
 			break;
 	}
+	mutex_unlock(&rcu_state.barrier_mutex);
 	return count ? count : SHRINK_STOP;
 }
 
