@@ -177,6 +177,7 @@ static size_t huge_class_size;
 
 struct size_class {
 	spinlock_t lock;
+	bool compacting;
 	struct list_head fullness_list[NR_ZS_FULLNESS];
 	/*
 	 * Size of objects stored in this class. Must be multiple
@@ -2139,6 +2140,11 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 	unsigned long pages_freed = 0;
 
 	spin_lock(&class->lock);
+	if (class->compacting) {
+		spin_unlock(&class->lock);
+		return 0;
+	}
+	class->compacting = true;
 	while (zs_can_compact(class)) {
 		struct zspage *src;
 		bool moved;
@@ -2174,6 +2180,7 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 	}
 	if (dst)
 		putback_zspage(class, dst);
+	class->compacting = false;
 	spin_unlock(&class->lock);
 
 	return pages_freed;
