@@ -209,6 +209,12 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	return cpufreq_driver_resolve_freq(policy, freq);
 }
 
+bool schedutil_active(int cpu)
+{
+	return rcu_access_pointer(per_cpu(cpufreq_update_util_data, cpu)) ==
+	       &per_cpu(sugov_cpu, cpu).update_util;
+}
+
 static void sugov_get_util(struct sugov_cpu *sg_cpu)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
@@ -216,7 +222,7 @@ static void sugov_get_util(struct sugov_cpu *sg_cpu)
 
 	sg_cpu->max = max;
 	sg_cpu->bw_dl = cpu_bw_dl(rq);
-	sg_cpu->util = effective_cpu_util(sg_cpu->cpu, cpu_util_cfs(rq), max,
+	sg_cpu->util = effective_cpu_util(sg_cpu->cpu, cpu_util_cfs_boost(rq), max,
 					  FREQUENCY_UTIL, NULL);
 }
 

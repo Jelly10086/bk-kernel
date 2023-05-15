@@ -6869,10 +6869,17 @@ static unsigned long cpu_util_without(int cpu, struct task_struct *p)
  * Predicts what cpu_util(@cpu) would return if @p was migrated (and enqueued)
  * to @dst_cpu.
  */
-static unsigned long cpu_util_next(int cpu, struct task_struct *p, int dst_cpu)
+static unsigned long __cpu_util_next(int cpu, struct task_struct *p, int dst_cpu,
+				     bool boost)
 {
 	struct cfs_rq *cfs_rq = &cpu_rq(cpu)->cfs;
 	unsigned long util_est, util = READ_ONCE(cfs_rq->avg.util_avg);
+	unsigned long runnable = 0;
+
+	if (boost) {
+		runnable = READ_ONCE(cfs_rq->avg.runnable_avg);
+		util = max(util, runnable);
+	}
 
 	/*
 	 * If @p migrates from @cpu to another, remove its contribution. Or,
@@ -6887,6 +6894,8 @@ static unsigned long cpu_util_next(int cpu, struct task_struct *p, int dst_cpu)
 
 	if (sched_feat(UTIL_EST)) {
 		util_est = READ_ONCE(cfs_rq->avg.util_est.enqueued);
+		if (boost)
+			util_est = max(util_est, runnable);
 
 		/*
 		 * During wake-up, the task isn't enqueued yet and doesn't
@@ -6901,6 +6910,11 @@ static unsigned long cpu_util_next(int cpu, struct task_struct *p, int dst_cpu)
 	}
 
 	return min(util, capacity_orig_of(cpu));
+}
+
+static unsigned long cpu_util_next(int cpu, struct task_struct *p, int dst_cpu)
+{
+	return __cpu_util_next(cpu, p, dst_cpu, false);
 }
 
 /*
@@ -6969,6 +6983,8 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd)
 		 * NOTE: in case RT tasks are running, by default the
 		 * FREQUENCY_UTIL's utilization can be max OPP.
 		 */
+		if (runnable_boost(cpu))
+			util_freq = __cpu_util_next(cpu, p, dst_cpu, true);
 		cpu_util = effective_cpu_util(cpu, util_freq, cpu_cap,
 					      FREQUENCY_UTIL, tsk);
 		max_util = max(max_util, min(cpu_util, _cpu_cap));
@@ -10011,7 +10027,7 @@ static struct rq *find_busiest_queue(struct lb_env *env,
 			break;
 
 		case migrate_util:
-			util = cpu_util(cpu_of(rq));
+			util = min(cpu_util_cfs_boost(rq), capacity_orig_of(cpu_of(rq)));
 
 			/*
 			 * Don't try to pull utilization from a CPU with one

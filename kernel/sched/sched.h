@@ -3117,6 +3117,26 @@ static inline unsigned long cpu_util_cfs(struct rq *rq)
 	return util;
 }
 
+#ifdef CONFIG_CPU_FREQ_GOV_SCHEDUTIL
+bool schedutil_active(int cpu);
+#else
+static inline bool schedutil_active(int cpu) { return false; }
+#endif
+
+static inline bool runnable_boost(int cpu)
+{
+	return sched_feat(RUNNABLE_BOOST) && schedutil_active(cpu);
+}
+
+static inline unsigned long cpu_util_cfs_boost(struct rq *rq)
+{
+	unsigned long util = cpu_util_cfs(rq);
+
+	if (runnable_boost(cpu_of(rq)))
+		util = max(util, READ_ONCE(rq->cfs.avg.runnable_avg));
+	return util;
+}
+
 static inline unsigned long cpu_util_rt(struct rq *rq)
 {
 	return READ_ONCE(rq->avg_rt.util_avg);
