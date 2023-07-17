@@ -277,15 +277,21 @@ static inline void flush_tlb_mm(struct mm_struct *mm)
 	__tlbi_sync_s1ish();
 }
 
-static inline void flush_tlb_page_nosync(struct vm_area_struct *vma,
-					 unsigned long uaddr)
+static inline void __flush_tlb_page_nosync(struct mm_struct *mm,
+					   unsigned long uaddr)
 {
 	unsigned long addr;
 
 	dsb(ishst);
-	addr = __TLBI_VADDR(uaddr, ASID(vma->vm_mm));
+	addr = __TLBI_VADDR(uaddr, ASID(mm));
 	__tlbi(vale1is, addr);
 	__tlbi_user(vale1is, addr);
+}
+
+static inline void flush_tlb_page_nosync(struct vm_area_struct *vma,
+					 unsigned long uaddr)
+{
+	__flush_tlb_page_nosync(vma->vm_mm, uaddr);
 }
 
 static inline void flush_tlb_page(struct vm_area_struct *vma,
@@ -294,6 +300,31 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
 	flush_tlb_page_nosync(vma, uaddr);
 	__tlbi_sync_s1ish();
 }
+
+#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+static inline bool arch_tlbbatch_should_defer(struct mm_struct *mm)
+{
+	return !IS_ENABLED(CONFIG_ARM64_WORKAROUND_REPEAT_TLBI) ||
+	       !__cpus_have_const_cap(ARM64_WORKAROUND_REPEAT_TLBI);
+}
+
+static inline void arch_tlbbatch_add_pending(struct arch_tlbflush_unmap_batch *batch,
+					     struct mm_struct *mm, unsigned long addr)
+{
+	__flush_tlb_page_nosync(mm, addr);
+}
+
+static inline void arch_flush_tlb_batched_pending(struct mm_struct *mm)
+{
+	/* A local DSB cannot drain TLBIs issued by another CPU. */
+	flush_tlb_mm(mm);
+}
+
+static inline void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch)
+{
+	__tlbi_sync_s1ish();
+}
+#endif
 
 /*
  * This is meant to avoid soft lock-ups on large TLB flushing ranges and not

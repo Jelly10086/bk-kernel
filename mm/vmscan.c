@@ -1844,10 +1844,12 @@ free_it:
 		 * appear not as the counts should be low
 		 */
 		trace_android_vh_page_trylock_clear(page);
-		if (unlikely(PageTransHuge(page)))
+		if (unlikely(PageTransHuge(page))) {
+			try_to_unmap_flush();
 			destroy_compound_page(page);
-		else
+		} else {
 			list_add(&page->lru, &free_pages);
+		}
 		continue;
 
 activate_locked_split:

@@ -1309,7 +1309,9 @@ struct task_struct {
 	unsigned long rseq_event_mask;
 #endif
 
+#if !defined(CONFIG_ARM64) || !defined(CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH) || defined(__GENKSYMS__)
 	struct tlbflush_unmap_batch	tlb_ubc;
+#endif
 
 	union {
 		refcount_t		rcu_users;
@@ -1517,7 +1519,11 @@ struct task_struct {
 		unsigned	user_dumpable:1;
 		});
 
+#if defined(CONFIG_ARM64) && defined(CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH)
+	ANDROID_KABI_USE(2, struct tlbflush_unmap_batch tlb_ubc);
+#else
 	ANDROID_KABI_RESERVE(2);
+#endif
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
 	ANDROID_KABI_RESERVE(5);
