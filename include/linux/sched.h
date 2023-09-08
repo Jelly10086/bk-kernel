@@ -1526,7 +1526,11 @@ struct task_struct {
 #else
 	ANDROID_KABI_RESERVE(2);
 #endif
+#if defined(CONFIG_FREEZER) && !defined(CONFIG_PREEMPT_RT)
+	ANDROID_KABI_USE(3, unsigned int saved_state);
+#else
 	ANDROID_KABI_RESERVE(3);
+#endif
 	ANDROID_KABI_RESERVE(4);
 	ANDROID_KABI_RESERVE(5);
 #ifdef CONFIG_SYSVIPC

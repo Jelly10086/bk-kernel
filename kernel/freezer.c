@@ -118,6 +118,7 @@ static int __set_task_frozen(struct task_struct *p, void *arg)
 #ifdef CONFIG_LOCKDEP
 	WARN_ON_ONCE(debug_locks && p->lockdep_depth);
 #endif
+	p->saved_state = state;
 	WRITE_ONCE(p->__state, TASK_FROZEN);
 	return 1;
 }
@@ -165,6 +166,18 @@ bool freeze_task(struct task_struct *p)
 	return true;
 }
 
+static int __restore_freezer_state(struct task_struct *p, void *arg)
+{
+	if (READ_ONCE(p->__state) != TASK_FROZEN)
+		return 1;
+	if (p->saved_state == TASK_RUNNING)
+		return 0;
+
+	WRITE_ONCE(p->__state, p->saved_state);
+	p->saved_state = TASK_RUNNING;
+	return 1;
+}
+
 void __thaw_task(struct task_struct *p)
 {
 	unsigned long flags;
@@ -173,7 +186,7 @@ void __thaw_task(struct task_struct *p)
 	spin_lock_irqsave(&freezer_lock, flags);
 	if (READ_ONCE(p->__state) & TASK_FROZEN) {
 		/* A legacy cgroup can remain frozen across a system thaw. */
-		if (!freezing(p))
+		if (!freezing(p) && !task_call_func(p, __restore_freezer_state, NULL))
 			wake_up_state(p, TASK_FROZEN);
 		goto unlock;
 	}
