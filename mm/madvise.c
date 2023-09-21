@@ -331,6 +331,7 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 	struct page *page = NULL;
 	LIST_HEAD(page_list);
 	bool allow_shared = false;
+	unsigned int batch_count = 0;
 	bool abort_madvise = false;
 	bool skip = false;
 
@@ -409,14 +410,24 @@ huge_unlock:
 	}
 
 regular_page:
-	if (pmd_trans_unstable(pmd))
-		return 0;
 #endif
 	tlb_change_page_size(tlb, PAGE_SIZE);
-	orig_pte = pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
+restart:
+	if (pmd_trans_unstable(pmd))
+		goto out;
+	orig_pte = pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
 	flush_tlb_batched_pending(mm);
 	arch_enter_lazy_mmu_mode();
 	for (; addr < end; pte++, addr += PAGE_SIZE) {
+		if (++batch_count == SWAP_CLUSTER_MAX) {
+			batch_count = 0;
+			if (need_resched()) {
+				arch_leave_lazy_mmu_mode();
+				pte_unmap_unlock(orig_pte, ptl);
+				cond_resched();
+				goto restart;
+			}
+		}
 		ptent = *pte;
 
 		if (pte_none(ptent))
@@ -447,19 +458,16 @@ regular_page:
 				put_page(page);
 				break;
 			}
+			arch_leave_lazy_mmu_mode();
 			pte_unmap_unlock(orig_pte, ptl);
 			if (split_huge_page(page)) {
 				unlock_page(page);
 				put_page(page);
-				pte_offset_map_lock(mm, pmd, addr, &ptl);
-				break;
+				goto out;
 			}
 			unlock_page(page);
 			put_page(page);
-			pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
-			pte--;
-			addr -= PAGE_SIZE;
-			continue;
+			goto restart;
 		}
 
 		/*
@@ -503,7 +511,8 @@ regular_page:
 
 	arch_leave_lazy_mmu_mode();
 	pte_unmap_unlock(orig_pte, ptl);
-	if (pageout)
+out:
+	if (!list_empty(&page_list))
 		reclaim_pages(&page_list);
 	cond_resched();
 
