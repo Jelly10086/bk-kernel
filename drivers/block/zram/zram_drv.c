@@ -643,9 +643,12 @@ static bool pp_candidate(struct zram *zram, u32 index, const struct zram_scan *s
 		return false;
 	if ((scan->mode & PP_HUGE) && !zram_test_flag(zram, index, ZRAM_HUGE))
 		return false;
+#ifdef CONFIG_ZRAM_MULTI_COMP
 	if (scan->priority)
 		return zram_priority(zram, index) < scan->priority &&
+		       !(zram->table[index].flags & ZRAM_TRIED(scan->priority)) &&
 		       zram_get_obj_size(zram, index) >= scan->threshold;
+#endif
 
 	return !IS_ENABLED(CONFIG_ZRAM_SHENG) ||
 		zram_test_flag(zram, index, ZRAM_COMPRESS_LOW);
@@ -1726,7 +1729,7 @@ static void zram_free_page(struct zram *zram, size_t index)
 #endif
 	zram_clear_idle(zram, index);
 #ifdef CONFIG_ZRAM_MULTI_COMP
-	zram->table[index].flags &= ~ZRAM_PRIO_MASK;
+	zram->table[index].flags &= ~(ZRAM_PRIO_MASK | ZRAM_TRIED_MASK);
 #endif
 	if (zram_test_flag(zram, index, ZRAM_COMPRESS_LOW)) {
 		zram_clear_flag(zram, index, ZRAM_COMPRESS_LOW);
@@ -1971,8 +1974,9 @@ out:
 
 #ifdef CONFIG_ZRAM_MULTI_COMP
 static int recompress_slot(struct zram *zram, u32 index, struct page *page,
-			   unsigned int priority)
+			   const struct zram_scan *scan)
 {
+	unsigned int priority = scan->priority;
 	struct zs_pool *pool = zram->mem_pool;
 	unsigned int old_size = zram_get_obj_size(zram, index), size;
 	struct zcomp_strm *strm;
@@ -1990,7 +1994,11 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 	if (ret)
 		goto out;
 	if (size >= huge_class_size || size >= old_size ||
-	    zs_lookup_class_index(pool, size) >= zs_lookup_class_index(pool, old_size))
+	    zs_lookup_class_index(pool, size) >= zs_lookup_class_index(pool, old_size)) {
+		zram->table[index].flags |= ZRAM_TRIED(priority);
+		goto out;
+	}
+	if (scan->threshold && size >= scan->threshold)
 		goto out;
 
 	/* Do not enter direct reclaim with the old slot and writer locked. */
@@ -2023,17 +2031,63 @@ static ssize_t recompress_store(struct device *dev, struct device_attribute *att
 	struct zram_scan scan = {};
 	struct zram_pp *pp;
 	struct page *page;
+	char *args, *input, *token, *value, *algo = NULL;
+	bool have_limit = false, have_threshold = false;
+	int priority = -1, ret = -EINVAL;
+	u64 limit = U64_MAX;
 	u32 index;
-	int ret = -EINVAL;
-	unsigned int priority;
 
-	if (!str_has_prefix(buf, "priority=") ||
-	    kstrtouint(buf + strlen("priority="), 10, &priority) ||
-	    !priority || priority >= ZRAM_MAX_COMPS)
+	if (strnlen(buf, len) != len)
 		return -EINVAL;
+	input = kstrdup(buf, GFP_KERNEL);
+	if (!input)
+		return -ENOMEM;
+	args = strim(input);
+	if (!*args)
+		goto out;
+	while ((token = strsep(&args, " \t"))) {
+		if (!*token)
+			continue;
+		value = strchr(token, '=');
+		if (!value || !*++value)
+			goto out;
+		value[-1] = '\0';
+		if (!strcmp(token, "type") && !scan.mode) {
+			if (!strcmp(value, "idle"))
+				scan.mode = PP_IDLE;
+			else if (!strcmp(value, "huge"))
+				scan.mode = PP_HUGE;
+			else if (!strcmp(value, "huge_idle"))
+				scan.mode = PP_HUGE | PP_IDLE;
+			else
+				goto out;
+		} else if (!strcmp(token, "priority") && priority < 0) {
+			if (kstrtoint(value, 10, &priority) ||
+			    priority < 1 || priority >= ZRAM_MAX_COMPS)
+				goto out;
+		} else if (!strcmp(token, "algo") && !algo) {
+			algo = value;
+		} else if (!strcmp(token, "threshold") && !have_threshold) {
+			if (kstrtouint(value, 10, &scan.threshold))
+				goto out;
+			have_threshold = true;
+		} else if (!strcmp(token, "max_pages") && !have_limit) {
+			if (kstrtoull(value, 10, &limit))
+				goto out;
+			have_limit = true;
+		} else {
+			goto out;
+		}
+	}
 	down_read(&zram->init_lock);
-	if (!init_done(zram) || !zram->comps[priority])
+	priority = find_algorithm(zram, 1, priority, algo);
+	if (!init_done(zram) || priority < 1 || !zram->comps[priority] ||
+	    scan.threshold >= huge_class_size)
 		goto unlock;
+	if (!limit) {
+		ret = 0;
+		goto unlock;
+	}
 	if (atomic_cmpxchg(&zram->post_processing, 0, 1)) {
 		ret = -EAGAIN;
 		goto unlock;
@@ -2049,14 +2103,17 @@ static ssize_t recompress_store(struct device *dev, struct device_attribute *att
 	ret = pp_scan(zram, pp, &scan, 0, zram->disksize >> PAGE_SHIFT);
 	if (ret)
 		goto finish;
-	while (pp_next(pp, &index)) {
+	while (limit && pp_next(pp, &index)) {
 		cond_resched();
 		zram_slot_lock(zram, index);
 		if (zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
 			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
-			ret = recompress_slot(zram, index, page, priority);
+			limit--;
+			ret = recompress_slot(zram, index, page, &scan);
 		}
 		zram_slot_unlock(zram, index);
+		if (!ret && fatal_signal_pending(current))
+			ret = -EINTR;
 		if (ret)
 			break;
 	}
@@ -2066,6 +2123,8 @@ finish:
 	pp_release(zram, pp);
 unlock:
 	up_read(&zram->init_lock);
+out:
+	kfree(input);
 	return ret ?: len;
 }
 static DEVICE_ATTR_WO(recompress);
@@ -2786,6 +2845,9 @@ static int __init zram_init(void)
 	int ret;
 
 	BUILD_BUG_ON(__NR_ZRAM_PAGEFLAGS + 4 > BITS_PER_LONG);
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	BUILD_BUG_ON(__NR_ZRAM_PAGEFLAGS + 9 > BITS_PER_LONG);
+#endif
 	ret = cpuhp_setup_state_multi(CPUHP_ZCOMP_PREPARE, "block/zram:prepare",
 				      zcomp_cpu_up_prepare, zcomp_cpu_dead);
 	if (ret < 0)
