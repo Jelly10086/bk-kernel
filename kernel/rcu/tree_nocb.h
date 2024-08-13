@@ -225,7 +225,10 @@ static bool __wake_nocb_gp(struct rcu_data *rdp_gp,
 	raw_spin_unlock_irqrestore(&rdp_gp->nocb_gp_lock, flags);
 	if (needwake) {
 		trace_rcu_nocb_wake(rcu_state.name, rdp->cpu, TPS("DoWake"));
-		wake_up_process(rdp_gp->nocb_gp_kthread);
+		if (force || cpu_is_offline(raw_smp_processor_id()))
+			wake_up_process(rdp_gp->nocb_gp_kthread);
+		else
+			swake_up_one(&rdp_gp->nocb_gp_wq);
 	}
 
 	return needwake;
@@ -1032,7 +1035,6 @@ static int rdp_offload_toggle(struct rcu_data *rdp,
 {
 	struct rcu_segcblist *cblist = &rdp->cblist;
 	struct rcu_data *rdp_gp = rdp->nocb_gp_rdp;
-	bool wake_gp = false;
 
 	rcu_segcblist_offload(cblist, offload);
 
@@ -1040,21 +1042,13 @@ static int rdp_offload_toggle(struct rcu_data *rdp,
 		rdp->nocb_cb_sleep = false;
 	rcu_nocb_unlock_irqrestore(rdp, flags);
 
-	/*
-	 * Ignore former value of nocb_cb_sleep and force wake up as it could
-	 * have been spuriously set to false already.
-	 */
 	swake_up_one(&rdp->nocb_cb_wq);
 
+	/* A normal enqueue may have cleared gp_sleep during a GP wait. */
 	raw_spin_lock_irqsave(&rdp_gp->nocb_gp_lock, flags);
-	if (rdp_gp->nocb_gp_sleep) {
-		rdp_gp->nocb_gp_sleep = false;
-		wake_gp = true;
-	}
+	WRITE_ONCE(rdp_gp->nocb_gp_sleep, false);
 	raw_spin_unlock_irqrestore(&rdp_gp->nocb_gp_lock, flags);
-
-	if (wake_gp)
-		wake_up_process(rdp_gp->nocb_gp_kthread);
+	wake_up_process(rdp_gp->nocb_gp_kthread);
 
 	return 0;
 }
@@ -1249,7 +1243,7 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 		rcu_nocb_unlock_irqrestore(rdp, flags);
 		if (!moved)
 			continue;
-		wake_nocb_gp(rdp, false);
+		wake_nocb_gp(rdp, true);
 		count += moved;
 		if (count >= sc->nr_to_scan)
 			break;
