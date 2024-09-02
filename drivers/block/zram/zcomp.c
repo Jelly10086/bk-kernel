@@ -71,8 +71,8 @@ static const struct {
 #if IS_ENABLED(CONFIG_CRYPTO_842)
 	{ "842", &crypto_ops },
 #endif
-#if IS_ENABLED(CONFIG_CRYPTO_ZSTD)
-	{ "zstd", &crypto_ops },
+#if IS_REACHABLE(CONFIG_CRYPTO_ZSTD)
+	{ "zstd", &backend_zstd },
 #endif
 };
 
