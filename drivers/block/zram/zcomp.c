@@ -62,8 +62,8 @@ static const struct {
 	{ "lzo", &backend_lzo },
 	{ "lzo-rle", &backend_lzo },
 #endif
-#if IS_ENABLED(CONFIG_CRYPTO_LZ4)
-	{ "lz4", &crypto_ops },
+#if IS_REACHABLE(CONFIG_CRYPTO_LZ4)
+	{ "lz4", &backend_lz4 },
 #endif
 #if IS_ENABLED(CONFIG_CRYPTO_LZ4HC)
 	{ "lz4hc", &crypto_ops },
