@@ -7,12 +7,15 @@
 #define _ZCOMP_H_
 
 #include <linux/local_lock.h>
+#include <linux/crypto.h>
 
 struct scatterlist;
 
 struct zcomp_params {
-	const char *name;
+	char name[CRYPTO_MAX_ALG_NAME];
 	int level;
+	void *dict;
+	size_t dict_sz;
 	void *drv_data;
 };
 
@@ -45,7 +48,7 @@ struct zcomp_strm {
 struct zcomp {
 	struct zcomp_strm __percpu *stream;
 	const struct zcomp_ops *ops;
-	struct zcomp_params params;
+	const struct zcomp_params *params;
 	struct hlist_node node;
 };
 
@@ -54,7 +57,9 @@ int zcomp_cpu_dead(unsigned int cpu, struct hlist_node *node);
 ssize_t zcomp_available_show(const char *comp, char *buf);
 bool zcomp_available_algorithm(const char *comp);
 
-struct zcomp *zcomp_create(const char *comp);
+int zcomp_configure(struct zcomp_params *params, int level, void *dict, size_t size);
+void zcomp_reset_params(struct zcomp_params *params);
+struct zcomp *zcomp_create(struct zcomp_params *params);
 void zcomp_destroy(struct zcomp *comp);
 
 struct zcomp_strm *zcomp_stream_get(struct zcomp *comp);

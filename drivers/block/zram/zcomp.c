@@ -101,7 +101,7 @@ static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp)
 	int ret;
 
 	zstrm->comp = comp;
-	ret = comp->ops->create(&comp->params, &zstrm->ctx);
+	ret = comp->ops->create(comp->params, &zstrm->ctx);
 	if (ret)
 		return ret;
 
@@ -153,7 +153,7 @@ int zcomp_compress(struct zcomp_strm *zstrm, const void *src, unsigned int *len)
 	struct zcomp *comp = zstrm->comp;
 
 	*len = PAGE_SIZE * 2;
-	return comp->ops->compress(&comp->params, &zstrm->ctx, src, zstrm->buffer, len);
+	return comp->ops->compress(comp->params, &zstrm->ctx, src, zstrm->buffer, len);
 }
 
 int zcomp_decompress(struct zcomp_strm *zstrm, struct scatterlist *sg,
@@ -168,11 +168,11 @@ int zcomp_decompress(struct zcomp_strm *zstrm, struct scatterlist *sg,
 		memcpy_from_page(src, sg_page(sg), sg->offset, sg->length);
 		memcpy_from_page(src + sg->length, sg_page(sg_next(sg)), 0,
 				 len - sg->length);
-		return comp->ops->decompress(&comp->params, &zstrm->ctx, src, len, dst);
+		return comp->ops->decompress(comp->params, &zstrm->ctx, src, len, dst);
 	}
 
 	base = kmap_local_page(sg_page(sg));
-	ret = comp->ops->decompress(&comp->params, &zstrm->ctx,
+	ret = comp->ops->decompress(comp->params, &zstrm->ctx,
 				   base + sg->offset, len, dst);
 	kunmap_local(base);
 	return ret;
@@ -225,20 +225,42 @@ void zcomp_destroy(struct zcomp *comp)
 {
 	cpuhp_state_remove_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
 	free_percpu(comp->stream);
-	if (comp->ops->release)
-		comp->ops->release(&comp->params);
 	kfree(comp);
 }
 
-/*
- * search available compressors for requested algorithm.
- * allocate new zcomp and initialize it. return compressing
- * backend pointer or ERR_PTR if things went bad. ERR_PTR(-EINVAL)
- * if requested algorithm is not supported, ERR_PTR(-ENOMEM) in
- * case of allocation error, or any other error potentially
- * returned by zcomp_init().
- */
-struct zcomp *zcomp_create(const char *compress)
+void zcomp_reset_params(struct zcomp_params *params)
+{
+	const struct zcomp_ops *ops = lookup_backend(params->name);
+
+	if (ops->release && params->drv_data)
+		ops->release(params);
+	vfree(params->dict);
+	memset(params, 0, sizeof(*params));
+}
+
+/* The caller transfers ownership of the dictionary only on success. */
+int zcomp_configure(struct zcomp_params *params, int level, void *dict, size_t size)
+{
+	const struct zcomp_ops *ops = lookup_backend(params->name);
+	struct zcomp_params next = {
+		.level = level,
+		.dict = dict,
+		.dict_sz = size,
+	};
+	int ret;
+
+	if (!ops->setup)
+		return -EOPNOTSUPP;
+	strscpy(next.name, params->name, sizeof(next.name));
+	ret = ops->setup(&next);
+	if (ret)
+		return ret;
+	zcomp_reset_params(params);
+	*params = next;
+	return 0;
+}
+
+struct zcomp *zcomp_create(struct zcomp_params *params)
 {
 	struct zcomp *comp;
 	int error;
@@ -248,26 +270,23 @@ struct zcomp *zcomp_create(const char *compress)
 	 * is not loaded yet. We must do it here, otherwise we are about to
 	 * call /sbin/modprobe under CPU hot-plug lock.
 	 */
-	if (!zcomp_available_algorithm(compress))
+	if (!zcomp_available_algorithm(params->name))
 		return ERR_PTR(-EINVAL);
 
 	comp = kzalloc(sizeof(struct zcomp), GFP_KERNEL);
 	if (!comp)
 		return ERR_PTR(-ENOMEM);
 
-	comp->ops = lookup_backend(compress);
-	comp->params.name = compress;
-	if (comp->ops->setup) {
-		error = comp->ops->setup(&comp->params);
+	comp->ops = lookup_backend(params->name);
+	comp->params = params;
+	if (comp->ops->setup && !params->drv_data) {
+		error = comp->ops->setup(params);
 		if (error)
 			goto free_comp;
 	}
 	error = zcomp_init(comp);
 	if (!error)
 		return comp;
-
-	if (comp->ops->release)
-		comp->ops->release(&comp->params);
 free_comp:
 	kfree(comp);
 	return ERR_PTR(error);

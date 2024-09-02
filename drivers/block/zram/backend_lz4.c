@@ -5,6 +5,15 @@
 
 #include "zcomp.h"
 
+static int lz4_setup(struct zcomp_params *params)
+{
+	if (params->dict_sz)
+		return -EOPNOTSUPP;
+	if (params->level < 0 || params->level > 65537)
+		return -EINVAL;
+	return 0;
+}
+
 static int lz4_create(const struct zcomp_params *params, struct zcomp_ctx *ctx)
 {
 	ctx->context = vzalloc(LZ4_MEM_COMPRESS);
@@ -35,6 +44,7 @@ static int lz4_decompress(const struct zcomp_params *params, struct zcomp_ctx *c
 }
 
 const struct zcomp_ops backend_lz4 = {
+	.setup = lz4_setup,
 	.create = lz4_create,
 	.destroy = lz4_destroy,
 	.compress = lz4_compress,

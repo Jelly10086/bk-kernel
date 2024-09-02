@@ -36,6 +36,7 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
+#include <linux/kernel_read_file.h>
 
 #include "zram_drv.h"
 
@@ -1340,7 +1341,7 @@ static ssize_t comp_algorithm_show(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 
 	down_read(&zram->init_lock);
-	sz = zcomp_available_show(zram->compressor, buf);
+	sz = zcomp_available_show(zram->params.name, buf);
 	up_read(&zram->init_lock);
 
 	return sz;
@@ -1350,16 +1351,13 @@ static ssize_t comp_algorithm_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
 	struct zram *zram = dev_to_zram(dev);
-	char compressor[ARRAY_SIZE(zram->compressor)];
-	size_t sz;
+	char compressor[ARRAY_SIZE(zram->params.name)];
 
-	strlcpy(compressor, buf, sizeof(compressor));
-	/* ignore trailing newline */
-	sz = strlen(compressor);
-	if (sz > 0 && compressor[sz - 1] == '\n')
-		compressor[sz - 1] = 0x00;
-
-	if (!zcomp_available_algorithm(compressor))
+	if (strscpy(compressor, buf, sizeof(compressor)) < 0 ||
+	    strnlen(buf, len) != len)
+		return -EINVAL;
+	strim(compressor);
+	if (!*compressor || !zcomp_available_algorithm(compressor))
 		return -EINVAL;
 
 	down_write(&zram->init_lock);
@@ -1369,9 +1367,73 @@ static ssize_t comp_algorithm_store(struct device *dev,
 		return -EBUSY;
 	}
 
-	strcpy(zram->compressor, compressor);
+	if (strcmp(zram->params.name, compressor)) {
+		zcomp_reset_params(&zram->params);
+		strscpy(zram->params.name, compressor, sizeof(zram->params.name));
+	}
 	up_write(&zram->init_lock);
 	return len;
+}
+
+static ssize_t algorithm_params_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	char *input, *args, *token, *value, *algo = NULL, *path = NULL;
+	void *dict = NULL;
+	int level = 0, priority = -1, size = 0, ret = -EINVAL;
+
+	if (strnlen(buf, len) != len)
+		return -EINVAL;
+	input = kstrdup(buf, GFP_KERNEL);
+	if (!input)
+		return -ENOMEM;
+	args = strim(input);
+	while ((token = strsep(&args, " \t"))) {
+		if (!*token)
+			continue;
+		value = strchr(token, '=');
+		if (!value || !*++value)
+			goto out;
+		value[-1] = '\0';
+		if (!strcmp(token, "level") && !level) {
+			if (kstrtoint(value, 10, &level) || level <= 0)
+				goto out;
+		} else if (!strcmp(token, "dict") && !path && *value == '/') {
+			path = value;
+		} else if (!strcmp(token, "algo") && !algo) {
+			algo = value;
+		} else if (!strcmp(token, "priority") && priority < 0) {
+			if (kstrtoint(value, 10, &priority) || priority != 0)
+				goto out;
+		} else {
+			goto out;
+		}
+	}
+	if (!path && !level)
+		goto out;
+
+	/* File I/O may recurse into the block layer. */
+	if (path) {
+		size = kernel_read_file_from_path(path, 0, &dict, SZ_1M, NULL,
+						  READING_POLICY);
+		if (size <= 0) {
+			ret = size ?: -EINVAL;
+			goto out;
+		}
+	}
+
+	down_write(&zram->init_lock);
+	if (init_done(zram))
+		ret = -EBUSY;
+	else if (!algo || !strcmp(zram->params.name, algo))
+		ret = zcomp_configure(&zram->params, level, dict, size);
+	up_write(&zram->init_lock);
+out:
+	if (ret)
+		vfree(dict);
+	kfree(input);
+	return ret ?: len;
 }
 
 static ssize_t compact_store(struct device *dev,
@@ -2060,11 +2122,8 @@ static void zram_reset_device(struct zram *zram)
 
 	zram->limit_pages = 0;
 
-	if (!init_done(zram)) {
-		reset_bdev(zram);
-		up_write(&zram->init_lock);
-		return;
-	}
+	if (!init_done(zram))
+		goto reset_params;
 
 	comp = zram->comp;
 	disksize = zram->disksize;
@@ -2082,6 +2141,10 @@ static void zram_reset_device(struct zram *zram)
 	zram_meta_free(zram, disksize);
 	memset(&zram->stats, 0, sizeof(zram->stats));
 	zcomp_destroy(comp);
+	zram->comp = NULL;
+reset_params:
+	zcomp_reset_params(&zram->params);
+	strscpy(zram->params.name, default_compressor, sizeof(zram->params.name));
 	reset_bdev(zram);
 	up_write(&zram->init_lock);
 }
@@ -2119,10 +2182,10 @@ static ssize_t disksize_store(struct device *dev,
 		goto out_unlock;
 	}
 
-	comp = zcomp_create(zram->compressor);
+	comp = zcomp_create(&zram->params);
 	if (IS_ERR(comp)) {
 		pr_err("Cannot initialise %s compressing backend\n",
-				zram->compressor);
+				zram->params.name);
 		err = PTR_ERR(comp);
 		goto out_free_meta;
 	}
@@ -2233,6 +2296,7 @@ static DEVICE_ATTR_WO(mem_used_max);
 static DEVICE_ATTR_WO(idle);
 static DEVICE_ATTR_RW(max_comp_streams);
 static DEVICE_ATTR_RW(comp_algorithm);
+static DEVICE_ATTR_WO(algorithm_params);
 #ifdef CONFIG_ZRAM_WRITEBACK
 static DEVICE_ATTR_RW(backing_dev);
 static DEVICE_ATTR_WO(writeback);
@@ -2261,6 +2325,7 @@ static struct attribute *zram_disk_attrs[] = {
 #endif
 	&dev_attr_max_comp_streams.attr,
 	&dev_attr_comp_algorithm.attr,
+	&dev_attr_algorithm_params.attr,
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_backing_dev.attr,
 	&dev_attr_writeback.attr,
@@ -2359,9 +2424,8 @@ static int zram_add(void)
 		blk_queue_max_write_zeroes_sectors(zram->disk->queue, UINT_MAX);
 
 	blk_queue_flag_set(QUEUE_FLAG_STABLE_WRITES, zram->disk->queue);
+	strscpy(zram->params.name, default_compressor, sizeof(zram->params.name));
 	device_add_disk(NULL, zram->disk, zram_disk_attr_groups);
-
-	strlcpy(zram->compressor, default_compressor, sizeof(zram->compressor));
 
 	zram_debugfs_register(zram);
 	pr_info("Added device: %s\n", zram->disk->disk_name);

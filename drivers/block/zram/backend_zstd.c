@@ -22,6 +22,8 @@ static int zstd_setup(struct zcomp_params *params)
 {
 	struct zstd_params *zp;
 
+	if (params->dict_sz)
+		return -EOPNOTSUPP;
 	if (params->level < 0 || params->level > ZSTD_maxCLevel())
 		return -EINVAL;
 	zp = kzalloc(sizeof(*zp), GFP_KERNEL);
