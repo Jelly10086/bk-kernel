@@ -31,6 +31,8 @@ struct zcomp_ops {
 			  const void *src, unsigned int len, void *dst);
 };
 
+extern const struct zcomp_ops backend_lzo;
+
 struct zcomp_strm {
 	local_lock_t lock;
 	void *buffer;

@@ -58,9 +58,9 @@ static const struct {
 	const char *name;
 	const struct zcomp_ops *ops;
 } backends[] = {
-#if IS_ENABLED(CONFIG_CRYPTO_LZO)
-	{ "lzo", &crypto_ops },
-	{ "lzo-rle", &crypto_ops },
+#if IS_REACHABLE(CONFIG_CRYPTO_LZO)
+	{ "lzo", &backend_lzo },
+	{ "lzo-rle", &backend_lzo },
 #endif
 #if IS_ENABLED(CONFIG_CRYPTO_LZ4)
 	{ "lz4", &crypto_ops },
