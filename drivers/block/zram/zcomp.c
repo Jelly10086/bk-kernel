@@ -65,7 +65,9 @@ static const struct {
 #if IS_REACHABLE(CONFIG_CRYPTO_LZ4)
 	{ "lz4", &backend_lz4 },
 #endif
-#if IS_ENABLED(CONFIG_CRYPTO_LZ4HC)
+#if defined(CONFIG_ZRAM_BACKEND_LZ4HC) && IS_REACHABLE(CONFIG_CRYPTO_LZ4)
+	{ "lz4hc", &backend_lz4hc },
+#elif IS_ENABLED(CONFIG_CRYPTO_LZ4HC)
 	{ "lz4hc", &crypto_ops },
 #endif
 #if IS_ENABLED(CONFIG_CRYPTO_842)

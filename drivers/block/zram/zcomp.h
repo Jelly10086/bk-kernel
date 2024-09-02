@@ -36,6 +36,7 @@ struct zcomp_ops {
 
 extern const struct zcomp_ops backend_lzo;
 extern const struct zcomp_ops backend_lz4;
+extern const struct zcomp_ops backend_lz4hc;
 extern const struct zcomp_ops backend_zstd;
 
 struct zcomp_strm {

@@ -75,6 +75,15 @@ config ZRAM_SHENG
 	  Enable ExtM idle generations, page lifetime counters and writeback
 	  controls used by HyperOS.
 
+config ZRAM_BACKEND_LZ4HC
+	bool "LZ4HC compression with optional dictionaries"
+	depends on ZRAM && CRYPTO_LZ4
+	select LZ4HC_COMPRESS
+	default y if ZRAM_SHENG
+	help
+	  Allow LZ4HC as a primary or secondary compressor. Its larger
+	  workspace is allocated only when selected.
+
 config ZRAM_MEMORY_TRACKING
 	bool "Track zRam block status"
 	depends on ZRAM && DEBUG_FS
