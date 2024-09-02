@@ -13,9 +13,30 @@ struct zstd_ctx {
 	void *dwksp;
 };
 
-static ZSTD_parameters zstd_params(const struct zcomp_params *params)
+struct zstd_params {
+	ZSTD_parameters params;
+	size_t csize;
+};
+
+static int zstd_setup(struct zcomp_params *params)
 {
-	return ZSTD_getParams(params->level ?: 3, 0, 0);
+	struct zstd_params *zp;
+
+	if (params->level < 0 || params->level > ZSTD_maxCLevel())
+		return -EINVAL;
+	zp = kzalloc(sizeof(*zp), GFP_KERNEL);
+	if (!zp)
+		return -ENOMEM;
+
+	zp->params = ZSTD_getParams(params->level ?: 3, PAGE_SIZE, 0);
+	zp->csize = ZSTD_CCtxWorkspaceBound(zp->params.cParams);
+	params->drv_data = zp;
+	return 0;
+}
+
+static void zstd_release(struct zcomp_params *params)
+{
+	kfree(params->drv_data);
 }
 
 static void zstd_destroy(struct zcomp_ctx *ctx)
@@ -29,7 +50,7 @@ static void zstd_destroy(struct zcomp_ctx *ctx)
 
 static int zstd_create(const struct zcomp_params *params, struct zcomp_ctx *ctx)
 {
-	size_t csize = ZSTD_CCtxWorkspaceBound(zstd_params(params).cParams);
+	const struct zstd_params *zp = params->drv_data;
 	size_t dsize = ZSTD_DCtxWorkspaceBound();
 	struct zstd_ctx *zctx;
 
@@ -37,12 +58,12 @@ static int zstd_create(const struct zcomp_params *params, struct zcomp_ctx *ctx)
 	if (!zctx)
 		return -ENOMEM;
 	ctx->context = zctx;
-	zctx->cwksp = vzalloc(csize);
+	zctx->cwksp = vzalloc(zp->csize);
 	zctx->dwksp = vzalloc(dsize);
 	if (!zctx->cwksp || !zctx->dwksp)
 		goto error;
 
-	zctx->cctx = ZSTD_initCCtx(zctx->cwksp, csize);
+	zctx->cctx = ZSTD_initCCtx(zctx->cwksp, zp->csize);
 	zctx->dctx = ZSTD_initDCtx(zctx->dwksp, dsize);
 	if (!zctx->cctx || !zctx->dctx)
 		goto error;
@@ -55,11 +76,12 @@ error:
 static int zstd_compress(const struct zcomp_params *params, struct zcomp_ctx *ctx,
 			 const void *src, void *dst, unsigned int *len)
 {
+	const struct zstd_params *zp = params->drv_data;
 	struct zstd_ctx *zctx = ctx->context;
 	size_t size;
 
 	size = ZSTD_compressCCtx(zctx->cctx, dst, *len, src, PAGE_SIZE,
-				 zstd_params(params));
+				 zp->params);
 	if (ZSTD_isError(size))
 		return -EIO;
 	*len = size;
@@ -76,6 +98,8 @@ static int zstd_decompress(const struct zcomp_params *params, struct zcomp_ctx *
 }
 
 const struct zcomp_ops backend_zstd = {
+	.setup = zstd_setup,
+	.release = zstd_release,
 	.create = zstd_create,
 	.destroy = zstd_destroy,
 	.compress = zstd_compress,
