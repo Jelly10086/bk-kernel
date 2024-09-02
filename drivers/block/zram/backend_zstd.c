@@ -16,29 +16,60 @@ struct zstd_ctx {
 struct zstd_params {
 	ZSTD_parameters params;
 	size_t csize;
+	void *cdict_buf;
+	void *ddict_buf;
+	ZSTD_CDict *cdict;
+	ZSTD_DDict *ddict;
 };
+
+static void zstd_free_params(struct zstd_params *zp)
+{
+	vfree(zp->cdict_buf);
+	vfree(zp->ddict_buf);
+	kfree(zp);
+}
 
 static int zstd_setup(struct zcomp_params *params)
 {
 	struct zstd_params *zp;
+	size_t csize, dsize;
+	int ret = -ENOMEM;
 
-	if (params->dict_sz)
-		return -EOPNOTSUPP;
 	if (params->level < 0 || params->level > ZSTD_maxCLevel())
 		return -EINVAL;
 	zp = kzalloc(sizeof(*zp), GFP_KERNEL);
 	if (!zp)
 		return -ENOMEM;
 
-	zp->params = ZSTD_getParams(params->level ?: 3, PAGE_SIZE, 0);
+	zp->params = ZSTD_getParams(params->level ?: 3, PAGE_SIZE, params->dict_sz);
 	zp->csize = ZSTD_CCtxWorkspaceBound(zp->params.cParams);
+	if (params->dict_sz) {
+		csize = ZSTD_CDictWorkspaceBound(zp->params.cParams);
+		dsize = ZSTD_DDictWorkspaceBound();
+		zp->cdict_buf = vzalloc(csize);
+		zp->ddict_buf = vzalloc(dsize);
+		if (!zp->cdict_buf || !zp->ddict_buf)
+			goto error;
+
+		/* Both 5.15 dictionary contexts reference the original bytes. */
+		zp->cdict = ZSTD_initCDict(params->dict, params->dict_sz,
+					   zp->params, zp->cdict_buf, csize);
+		zp->ddict = ZSTD_initDDict(params->dict, params->dict_sz,
+					   zp->ddict_buf, dsize);
+		ret = -EINVAL;
+		if (!zp->cdict || !zp->ddict)
+			goto error;
+	}
 	params->drv_data = zp;
 	return 0;
+error:
+	zstd_free_params(zp);
+	return ret;
 }
 
 static void zstd_release(struct zcomp_params *params)
 {
-	kfree(params->drv_data);
+	zstd_free_params(params->drv_data);
 }
 
 static void zstd_destroy(struct zcomp_ctx *ctx)
@@ -82,8 +113,12 @@ static int zstd_compress(const struct zcomp_params *params, struct zcomp_ctx *ct
 	struct zstd_ctx *zctx = ctx->context;
 	size_t size;
 
-	size = ZSTD_compressCCtx(zctx->cctx, dst, *len, src, PAGE_SIZE,
-				 zp->params);
+	if (zp->cdict)
+		size = ZSTD_compress_usingCDict(zctx->cctx, dst, *len, src,
+						PAGE_SIZE, zp->cdict);
+	else
+		size = ZSTD_compressCCtx(zctx->cctx, dst, *len, src, PAGE_SIZE,
+					 zp->params);
 	if (ZSTD_isError(size))
 		return -EIO;
 	*len = size;
@@ -93,8 +128,15 @@ static int zstd_compress(const struct zcomp_params *params, struct zcomp_ctx *ct
 static int zstd_decompress(const struct zcomp_params *params, struct zcomp_ctx *ctx,
 			   const void *src, unsigned int len, void *dst)
 {
+	const struct zstd_params *zp = params->drv_data;
 	struct zstd_ctx *zctx = ctx->context;
-	size_t size = ZSTD_decompressDCtx(zctx->dctx, dst, PAGE_SIZE, src, len);
+	size_t size;
+
+	if (zp->ddict)
+		size = ZSTD_decompress_usingDDict(zctx->dctx, dst, PAGE_SIZE,
+						  src, len, zp->ddict);
+	else
+		size = ZSTD_decompressDCtx(zctx->dctx, dst, PAGE_SIZE, src, len);
 
 	return size == PAGE_SIZE ? 0 : -EIO;
 }
