@@ -60,9 +60,7 @@ static const struct block_device_operations zram_devops;
 static const struct block_device_operations zram_wb_devops;
 
 static void zram_free_page(struct zram *zram, size_t index);
-static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
-				u32 index, int offset, struct bio *bio, bool access);
-
+static int read_from_zspool(struct zram *zram, u32 index, struct page *page);
 
 /* swap_slot_free_notify can run under the swap lock. */
 static __must_check bool zram_slot_trylock(struct zram *zram, u32 index)
@@ -485,7 +483,7 @@ static DEVICE_ATTR_RO(wb_pages_max);
 
 static void zram_clear_idle(struct zram *zram, u32 index)
 {
-	zram->table[index].flags &= ~(BIT(ZRAM_IDLE) | ZRAM_IDLE_MASK);
+	zram->table[index].flags &= ~(BIT(ZRAM_IDLE) | ZRAM_IDLE_MASK | BIT(ZRAM_PP_SLOT));
 }
 
 static unsigned int zram_idle_count(struct zram *zram, u32 index)
@@ -495,7 +493,7 @@ static unsigned int zram_idle_count(struct zram *zram, u32 index)
 
 static bool zram_idle_candidate(struct zram *zram, u32 index)
 {
-	if (zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
+	if (zram_test_flag(zram, index, ZRAM_PP_SLOT) ||
 	    zram_test_flag(zram, index, ZRAM_WB))
 		return false;
 	if (IS_ENABLED(CONFIG_ZRAM_SHENG))
@@ -610,6 +608,124 @@ static DEVICE_ATTR_WO(new);
 static DEVICE_ATTR_RO(new_stat);
 static DEVICE_ATTR_RO(idle_stat);
 static DEVICE_ATTR_RW(low_compress_ratio);
+#endif
+
+#if defined(CONFIG_ZRAM_WRITEBACK) || defined(CONFIG_ZRAM_MULTI_COMP)
+#define PP_BUCKET_SIZE 64
+#define PP_BUCKETS (PAGE_SIZE / PP_BUCKET_SIZE + 1)
+#define PP_HUGE BIT(0)
+#define PP_IDLE BIT(1)
+
+struct zram_pp_chunk {
+	struct zram_pp_chunk *next;
+	unsigned int count;
+	u32 indices[252];
+};
+
+struct zram_pp {
+	struct zram_pp_chunk *bucket[PP_BUCKETS];
+	int largest;
+};
+
+struct zram_scan {
+	unsigned int mode;
+	unsigned int age;
+	unsigned int priority;
+	unsigned int threshold;
+};
+
+static bool pp_candidate(struct zram *zram, u32 index, const struct zram_scan *scan)
+{
+	if (!zram_get_obj_size(zram, index) || zram_test_flag(zram, index, ZRAM_WB))
+		return false;
+	if ((scan->mode & PP_IDLE) && (!zram_test_flag(zram, index, ZRAM_IDLE) ||
+				       zram_idle_count(zram, index) < scan->age))
+		return false;
+	if ((scan->mode & PP_HUGE) && !zram_test_flag(zram, index, ZRAM_HUGE))
+		return false;
+	if (scan->priority)
+		return zram_priority(zram, index) < scan->priority &&
+		       zram_get_obj_size(zram, index) >= scan->threshold;
+
+	return !IS_ENABLED(CONFIG_ZRAM_SHENG) ||
+		zram_test_flag(zram, index, ZRAM_COMPRESS_LOW);
+}
+
+static int pp_scan(struct zram *zram, struct zram_pp *pp,
+		   const struct zram_scan *scan, u32 first, unsigned long count)
+{
+	unsigned long i;
+
+	for (i = 0; i < count; i++) {
+		struct zram_pp_chunk *chunk;
+		u32 index = first + i;
+		int bucket;
+
+		cond_resched();
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		zram_slot_lock(zram, index);
+		if (!pp_candidate(zram, index, scan)) {
+			zram_slot_unlock(zram, index);
+			continue;
+		}
+		bucket = zram_get_obj_size(zram, index) / PP_BUCKET_SIZE;
+		zram_set_flag(zram, index, ZRAM_PP_SLOT);
+		zram_slot_unlock(zram, index);
+
+		chunk = pp->bucket[bucket];
+		if (!chunk || chunk->count == ARRAY_SIZE(chunk->indices)) {
+			chunk = kmalloc(sizeof(*chunk), GFP_KERNEL);
+			if (!chunk) {
+				zram_slot_lock(zram, index);
+				zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+				zram_slot_unlock(zram, index);
+				return -ENOMEM;
+			}
+			chunk->next = pp->bucket[bucket];
+			chunk->count = 0;
+			pp->bucket[bucket] = chunk;
+			pp->largest = max(pp->largest, bucket);
+		}
+		chunk->indices[chunk->count++] = index;
+	}
+	return 0;
+}
+
+static bool pp_next(struct zram_pp *pp, u32 *index)
+{
+	while (pp->largest >= 0) {
+		struct zram_pp_chunk *chunk = pp->bucket[pp->largest];
+
+		if (!chunk) {
+			pp->largest--;
+			continue;
+		}
+		*index = chunk->indices[--chunk->count];
+		if (!chunk->count) {
+			pp->bucket[pp->largest] = chunk->next;
+			kfree(chunk);
+		}
+		return true;
+	}
+	return false;
+}
+
+static void pp_release(struct zram *zram, struct zram_pp *pp)
+{
+	u32 index;
+
+	if (pp) {
+		while (pp_next(pp, &index)) {
+			cond_resched();
+			zram_slot_lock(zram, index);
+			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+			zram_slot_unlock(zram, index);
+		}
+		kfree(pp);
+	}
+	atomic_set(&zram->post_processing, 0);
+}
 #endif
 
 #ifdef CONFIG_ZRAM_WRITEBACK
@@ -969,10 +1085,6 @@ put_entry:
 
 #define PAGE_WB_SIG "page_index="
 
-#define PAGE_WRITEBACK 0
-#define HUGE_WRITEBACK 1
-#define IDLE_WRITEBACK 2
-
 static int zram_parse_idle(const char *buf, unsigned long *limit, unsigned int *age)
 {
 	char *input, *args, *field;
@@ -997,213 +1109,143 @@ out:
 	return ret;
 }
 
-static ssize_t writeback_store(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t len)
+static int writeback_slot(struct zram *zram, u32 index, struct page *page)
 {
-	struct zram *zram = dev_to_zram(dev);
-	unsigned long nr_pages;
-	unsigned long index = 0;
+	struct zram_backing *entry;
+	struct bio_vec vec;
 	struct bio bio;
-	struct bio_vec bio_vec;
-	struct page *page;
-	ssize_t ret = len;
-	int mode, err;
-	struct zram_backing *entry = NULL;
-	unsigned long limit = ULONG_MAX;
-	unsigned int age = 1;
+	int ret = 0;
 
-	if (!strncmp(buf, "idle", 4)) {
-		err = zram_parse_idle(buf, &limit, &age);
-		if (err)
-			return err;
-		mode = IDLE_WRITEBACK;
-	} else if (sysfs_streq(buf, "huge"))
-		mode = HUGE_WRITEBACK;
-	else {
-		if (strncmp(buf, PAGE_WB_SIG, sizeof(PAGE_WB_SIG) - 1))
-			return -EINVAL;
+	zram_slot_lock(zram, index);
+	if (!zram_test_flag(zram, index, ZRAM_PP_SLOT))
+		goto unlock;
+	ret = read_from_zspool(zram, index, page);
+	if (ret)
+		goto unlock;
+	zram_slot_unlock(zram, index);
 
-		if (kstrtoul(buf + sizeof(PAGE_WB_SIG) - 1, 10, &index))
-			return -EINVAL;
+	spin_lock(&zram->wb_limit_lock);
+	if (zram->wb_limit_enable &&
+	    zram->bd_wb_limit < (1UL << (PAGE_SHIFT - 12)))
+		ret = -EIO;
+	spin_unlock(&zram->wb_limit_lock);
+	if (ret)
+		goto cancel;
 
-		mode = PAGE_WRITEBACK;
-	}
-
-	down_read(&zram->init_lock);
-	if (!init_done(zram)) {
-		ret = -EINVAL;
-		goto release_init_lock;
-	}
-
-	nr_pages = zram->disksize >> PAGE_SHIFT;
-	if (mode == PAGE_WRITEBACK) {
-		if (index >= nr_pages) {
-			ret = -EINVAL;
-			goto release_init_lock;
-		}
-		nr_pages = 1;
-	}
-
-	if (!zram->backing_dev) {
-		ret = -ENODEV;
-		goto release_init_lock;
-	}
-
-	if (atomic_cmpxchg(&zram->post_processing, 0, 1)) {
-		ret = -EAGAIN;
-		goto release_init_lock;
-	}
-	page = alloc_page(GFP_KERNEL);
-	if (!page) {
+	entry = kmalloc(sizeof(*entry), GFP_NOIO);
+	if (!entry) {
 		ret = -ENOMEM;
-		goto finish;
+		goto cancel;
 	}
+	entry->block = alloc_block_bdev(zram);
+	if (!entry->block) {
+		kfree(entry);
+		ret = -ENOSPC;
+		goto cancel;
+	}
+	refcount_set(&entry->refs, 1);
 
-	for (; nr_pages && limit; index++, nr_pages--) {
-		struct bio_vec bvec;
-
-		cond_resched();
-		bvec.bv_page = page;
-		bvec.bv_len = PAGE_SIZE;
-		bvec.bv_offset = 0;
-
-		zram_slot_lock(zram, index);
-		if (!zram_allocated(zram, index))
-			goto next;
-
-		if (zram_test_flag(zram, index, ZRAM_WB) ||
-				zram_test_flag(zram, index, ZRAM_SAME) ||
-				zram_test_flag(zram, index, ZRAM_UNDER_WB))
-			goto next;
-
-		if (IS_ENABLED(CONFIG_ZRAM_SHENG) &&
-		    !zram_test_flag(zram, index, ZRAM_COMPRESS_LOW))
-			goto next;
-		if (mode == IDLE_WRITEBACK &&
-		    (!zram_test_flag(zram, index, ZRAM_IDLE) ||
-		     zram_idle_count(zram, index) < age))
-			goto next;
-		if (mode == HUGE_WRITEBACK &&
-			  !zram_test_flag(zram, index, ZRAM_HUGE))
-			goto next;
-		/*
-		 * Clearing ZRAM_UNDER_WB is duty of caller.
-		 * IOW, zram_free_page never clear it.
-		 */
-		zram_set_flag(zram, index, ZRAM_UNDER_WB);
-		/* Need for hugepage writeback racing */
-		zram_set_flag(zram, index, ZRAM_IDLE);
-		zram_slot_unlock(zram, index);
-		spin_lock(&zram->wb_limit_lock);
-		if (zram->wb_limit_enable &&
-		    zram->bd_wb_limit < (1UL << (PAGE_SHIFT - 12))) {
-			spin_unlock(&zram->wb_limit_lock);
-			ret = -EIO;
-			goto cancel;
-		}
-		spin_unlock(&zram->wb_limit_lock);
-
-		if (!entry) {
-			entry = kmalloc(sizeof(*entry), GFP_NOIO);
-			if (!entry) {
-				ret = -ENOMEM;
-				goto cancel;
-			}
-			entry->block = alloc_block_bdev(zram);
-			if (!entry->block) {
-				kfree(entry);
-				entry = NULL;
-				ret = -ENOSPC;
-				goto cancel;
-			}
-			refcount_set(&entry->refs, 1);
-		}
-		err = zram_bvec_read(zram, &bvec, index, 0, NULL, false);
-		if (err) {
-			ret = err;
-			zram_slot_lock(zram, index);
-			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_idle(zram, index);
-			zram_slot_unlock(zram, index);
-			continue;
-		}
-
-		bio_init(&bio, &bio_vec, 1);
-		bio_set_dev(&bio, zram->bdev);
-		bio.bi_iter.bi_sector = entry->block << SECTORS_PER_PAGE_SHIFT;
-		bio.bi_opf = REQ_OP_WRITE | REQ_SYNC;
-
-		bio_add_page(&bio, bvec.bv_page, bvec.bv_len,
-				bvec.bv_offset);
-		/*
-		 * XXX: A single page IO would be inefficient for write
-		 * but it would be not bad as starter.
-		 */
-		err = submit_bio_wait(&bio);
-		if (err) {
-			zram_slot_lock(zram, index);
-			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_idle(zram, index);
-			zram_slot_unlock(zram, index);
-			/*
-			 * Return last IO error unless every IO were
-			 * not suceeded.
-			 */
-			ret = err;
-			continue;
-		}
-
+	bio_init(&bio, &vec, 1);
+	bio_set_dev(&bio, zram->bdev);
+	bio.bi_iter.bi_sector = entry->block << SECTORS_PER_PAGE_SHIFT;
+	bio.bi_opf = REQ_OP_WRITE | REQ_SYNC;
+	ret = bio_add_page(&bio, page, PAGE_SIZE, 0) == PAGE_SIZE ?
+		submit_bio_wait(&bio) : -EIO;
+	bio_uninit(&bio);
+	if (!ret) {
 		atomic64_inc(&zram->stats.bd_writes);
-		limit--;
 		spin_lock(&zram->wb_limit_lock);
 		if (zram->wb_limit_enable)
 			zram->bd_wb_limit -= min_t(u64, zram->bd_wb_limit,
 						 1UL << (PAGE_SHIFT - 12));
 		spin_unlock(&zram->wb_limit_lock);
-		/*
-		 * We released zram_slot_lock so need to check if the slot was
-		 * changed. If there is freeing for the slot, we can catch it
-		 * easily by zram_allocated.
-		 * A subtle case is the slot is freed/reallocated/marked as
-		 * ZRAM_IDLE again. To close the race, idle_store doesn't
-		 * mark ZRAM_IDLE once it found the slot was ZRAM_UNDER_WB.
-		 * Thus, we could close the race by checking ZRAM_IDLE bit.
-		 */
-		zram_slot_lock(zram, index);
-		if (!zram_allocated(zram, index) ||
-			  !zram_test_flag(zram, index, ZRAM_IDLE)) {
-			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_idle(zram, index);
-			goto next;
-		}
-
-		zram_free_page(zram, index);
-		zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-		zram_set_flag(zram, index, ZRAM_WB);
-		zram->table[index].backing = entry;
-		entry = NULL;
-		atomic64_inc(&zram->stats.pages_stored);
-next:
-		zram_slot_unlock(zram, index);
 	}
 
-	goto out;
+	zram_slot_lock(zram, index);
+	if (!ret && zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
+		zram_free_page(zram, index);
+		zram_set_flag(zram, index, ZRAM_WB);
+		zram->table[index].backing = entry;
+		atomic64_inc(&zram->stats.pages_stored);
+	} else {
+		zram_put_backing(zram, entry);
+	}
+	if (!ret)
+		ret = 1;
+	goto unlock;
 cancel:
 	zram_slot_lock(zram, index);
-	zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-	if (mode != IDLE_WRITEBACK)
-		zram_clear_idle(zram, index);
+unlock:
+	zram_clear_flag(zram, index, ZRAM_PP_SLOT);
 	zram_slot_unlock(zram, index);
-out:
-	if (entry)
-		zram_put_backing(zram, entry);
-	__free_page(page);
-finish:
-	atomic_set(&zram->post_processing, 0);
-release_init_lock:
-	up_read(&zram->init_lock);
-
 	return ret;
+}
+
+static ssize_t writeback_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct zram_scan scan = { .age = 1 };
+	struct zram_pp *pp;
+	struct page *page;
+	unsigned long count, limit = ULONG_MAX;
+	u32 first = 0, index;
+	int ret;
+
+	if (!strncmp(buf, "idle", 4)) {
+		ret = zram_parse_idle(buf, &limit, &scan.age);
+		if (ret)
+			return ret;
+		scan.mode = PP_IDLE;
+	} else if (sysfs_streq(buf, "huge")) {
+		scan.mode = PP_HUGE;
+	} else if (sysfs_streq(buf, "huge_idle")) {
+		scan.mode = PP_HUGE | PP_IDLE;
+	} else if (!str_has_prefix(buf, PAGE_WB_SIG) ||
+		   kstrtou32(buf + strlen(PAGE_WB_SIG), 10, &first)) {
+		return -EINVAL;
+	}
+
+	down_read(&zram->init_lock);
+	count = zram->disksize >> PAGE_SHIFT;
+	ret = -EINVAL;
+	if (first >= count)
+		goto unlock;
+	if (!scan.mode)
+		count = 1;
+	if (!zram->backing_dev) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	if (atomic_cmpxchg(&zram->post_processing, 0, 1)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+
+	pp = kzalloc(sizeof(*pp), GFP_KERNEL);
+	page = alloc_page(GFP_KERNEL);
+	if (!pp || !page) {
+		ret = -ENOMEM;
+		goto finish;
+	}
+	ret = pp_scan(zram, pp, &scan, first, limit ? count : 0);
+	if (ret)
+		goto finish;
+	while (limit && pp_next(pp, &index)) {
+		cond_resched();
+		ret = writeback_slot(zram, index, page);
+		if (ret < 0)
+			goto finish;
+		limit -= ret;
+	}
+	ret = 0;
+finish:
+	if (page)
+		__free_page(page);
+	pp_release(zram, pp);
+unlock:
+	up_read(&zram->init_lock);
+	return ret ?: len;
 }
 
 #else
@@ -1727,7 +1769,7 @@ out:
 	zram_set_handle(zram, index, 0);
 	zram_set_obj_size(zram, index, 0);
 	WARN_ON_ONCE(zram->table[index].flags &
-		~(1UL << ZRAM_LOCK | 1UL << ZRAM_UNDER_WB));
+		~BIT(ZRAM_LOCK));
 }
 
 /* The slot must remain locked until the object is unmapped. */
@@ -1751,14 +1793,13 @@ static int read_from_zspool(struct zram *zram, u32 index, struct page *page)
 }
 
 static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
-				struct bio *bio, bool partial_io, bool access)
+				struct bio *bio, bool partial_io)
 {
 	unsigned long handle;
 	int ret;
 
 	zram_slot_lock(zram, index);
-	if (access)
-		zram_accessed(zram, index);
+	zram_accessed(zram, index);
 #ifdef CONFIG_ZRAM_WRITEBACK
 	if (zram_test_flag(zram, index, ZRAM_WB)) {
 		struct zram_backing *entry = zram->table[index].backing;
@@ -1789,7 +1830,7 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 }
 
 static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
-				u32 index, int offset, struct bio *bio, bool access)
+				u32 index, int offset, struct bio *bio)
 {
 	int ret;
 	struct page *page;
@@ -1802,7 +1843,7 @@ static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
 			return -ENOMEM;
 	}
 
-	ret = __zram_bvec_read(zram, page, index, bio, is_partial_io(bvec), access);
+	ret = __zram_bvec_read(zram, page, index, bio, is_partial_io(bvec));
 	if (unlikely(ret))
 		goto out;
 
@@ -1979,8 +2020,10 @@ static ssize_t recompress_store(struct device *dev, struct device_attribute *att
 				const char *buf, size_t len)
 {
 	struct zram *zram = dev_to_zram(dev);
+	struct zram_scan scan = {};
+	struct zram_pp *pp;
 	struct page *page;
-	unsigned long index;
+	u32 index;
 	int ret = -EINVAL;
 	unsigned int priority;
 
@@ -1996,26 +2039,31 @@ static ssize_t recompress_store(struct device *dev, struct device_attribute *att
 		goto unlock;
 	}
 
+	scan.priority = priority;
+	pp = kzalloc(sizeof(*pp), GFP_KERNEL);
 	page = alloc_page(GFP_KERNEL);
-	if (!page) {
+	if (!pp || !page) {
 		ret = -ENOMEM;
 		goto finish;
 	}
-	ret = 0;
-	for (index = 0; index < zram->disksize >> PAGE_SHIFT; index++) {
+	ret = pp_scan(zram, pp, &scan, 0, zram->disksize >> PAGE_SHIFT);
+	if (ret)
+		goto finish;
+	while (pp_next(pp, &index)) {
 		cond_resched();
 		zram_slot_lock(zram, index);
-		if (zram_get_obj_size(zram, index) &&
-		    !zram_test_flag(zram, index, ZRAM_WB) &&
-		    zram_priority(zram, index) < priority)
+		if (zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
+			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
 			ret = recompress_slot(zram, index, page, priority);
+		}
 		zram_slot_unlock(zram, index);
 		if (ret)
 			break;
 	}
-	__free_page(page);
 finish:
-	atomic_set(&zram->post_processing, 0);
+	if (page)
+		__free_page(page);
+	pp_release(zram, pp);
 unlock:
 	up_read(&zram->init_lock);
 	return ret ?: len;
@@ -2042,7 +2090,7 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 		if (!page)
 			return -ENOMEM;
 
-		ret = __zram_bvec_read(zram, page, index, bio, true, true);
+		ret = __zram_bvec_read(zram, page, index, bio, true);
 		if (ret)
 			goto out;
 
@@ -2114,7 +2162,7 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 
 	if (!op_is_write(op)) {
 		atomic64_inc(&zram->stats.num_reads);
-		ret = zram_bvec_read(zram, bvec, index, offset, bio, true);
+		ret = zram_bvec_read(zram, bvec, index, offset, bio);
 		flush_dcache_page(bvec->bv_page);
 	} else {
 		atomic64_inc(&zram->stats.num_writes);
