@@ -52,6 +52,10 @@ void *zs_map_object(struct zs_pool *pool, unsigned long handle,
 			enum zs_mapmode mm);
 void zs_unmap_object(struct zs_pool *pool, unsigned long handle);
 
+/* Serialize object replacement and free against all accesses. */
+void zs_obj_write(struct zs_pool *pool, unsigned long handle,
+		  const void *src, size_t len);
+
 unsigned long zs_get_total_pages(struct zs_pool *pool);
 unsigned long zs_compact(struct zs_pool *pool);
 

@@ -264,6 +264,7 @@ struct zspage {
 	};
 	unsigned int inuse;
 	unsigned int freeobj;
+	atomic_t readers;
 	struct page *first_page;
 	struct list_head list; /* fullness list */
 #ifdef CONFIG_COMPACTION
@@ -985,6 +986,7 @@ static struct zspage *alloc_zspage(struct zs_pool *pool,
 	if (!IS_ENABLED(CONFIG_COMPACTION))
 		gfp &= ~__GFP_MOVABLE;
 
+	atomic_set(&zspage->readers, 0);
 	zspage->magic = ZSPAGE_MAGIC;
 	migrate_lock_init(zspage);
 
@@ -1260,6 +1262,61 @@ void zs_unmap_object(struct zs_pool *pool, unsigned long handle)
 	unpin_tag(handle);
 }
 EXPORT_SYMBOL_GPL(zs_unmap_object);
+
+/*
+ * Pin only while resolving the handle. Both compaction and page migration
+ * hold the class lock when checking readers, so the copy may be preempted
+ * without leaving a bit spinlock held. The caller owns the object's lifetime.
+ */
+static struct page *zs_obj_begin(struct zs_pool *pool, unsigned long handle,
+				 size_t len, unsigned int *offset)
+{
+	struct size_class *class;
+	struct zspage *zspage;
+	struct page *page;
+	unsigned int index, header;
+
+	pin_tag(handle);
+	obj_to_location(handle_to_obj(handle), &page, &index);
+	zspage = get_zspage(page);
+	class = pool->size_class[zspage->class];
+	spin_lock(&class->lock);
+	atomic_inc(&zspage->readers);
+	spin_unlock(&class->lock);
+	unpin_tag(handle);
+
+	header = PageHugeObject(page) ? 0 : ZS_HANDLE_SIZE;
+	VM_BUG_ON(!len || len > class->size - header);
+	*offset = offset_in_page(class->size * index) + header;
+	if (unlikely(*offset == PAGE_SIZE)) {
+		page = get_next_page(page);
+		*offset = 0;
+	}
+	return page;
+}
+
+static void zs_obj_end(unsigned long handle)
+{
+	struct page *page;
+	unsigned int index;
+
+	obj_to_location(READ_ONCE(*(unsigned long *)handle), &page, &index);
+	atomic_dec_return_release(&get_zspage(page)->readers);
+}
+
+void zs_obj_write(struct zs_pool *pool, unsigned long handle,
+		  const void *src, size_t len)
+{
+	unsigned int offset;
+	struct page *page = zs_obj_begin(pool, handle, len, &offset);
+	size_t first = min_t(size_t, len, PAGE_SIZE - offset);
+
+	memcpy_to_page(page, offset, src, first);
+	if (len > first)
+		memcpy_to_page(get_next_page(page), 0, src + first, len - first);
+	zs_obj_end(handle);
+}
+EXPORT_SYMBOL_GPL(zs_obj_write);
 
 /**
  * zs_huge_class_size() - Returns the size (in bytes) of the first huge
@@ -1556,6 +1613,9 @@ static bool migrate_zspage(struct size_class *class, struct zspage *src,
 	unsigned long used_obj, free_obj, handle;
 	int obj_idx = 0;
 	bool moved = false;
+
+	if (atomic_read_acquire(&src->readers))
+		return false;
 
 	while (1) {
 		handle = find_alloced_obj(class, s_page, &obj_idx);
@@ -1874,6 +1934,11 @@ static int zs_page_migrate(struct address_space *mapping, struct page *newpage,
 	offset = get_first_obj_offset(page);
 
 	spin_lock(&class->lock);
+	if (atomic_read_acquire(&zspage->readers)) {
+		spin_unlock(&class->lock);
+		migrate_write_unlock(zspage);
+		return -EAGAIN;
+	}
 	if (!get_zspage_inuse(zspage)) {
 		/*
 		 * Set "offset" to end of the page so that every loops
