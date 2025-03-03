@@ -1689,7 +1689,7 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 		dst = kmap_local_page(page);
 		ret = zcomp_decompress(zstrm, sg, size, dst);
 		kunmap_local(dst);
-		zcomp_stream_put(zram->comp);
+		zcomp_stream_put(zstrm);
 	}
 	zs_obj_read_sg_end(zram->mem_pool, handle);
 	zram_slot_unlock(zram, index);
@@ -1752,54 +1752,29 @@ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 		kunmap_atomic(mem);
 		/* Free memory associated with this sector now. */
 		flags = ZRAM_SAME;
-		atomic64_inc(&zram->stats.same_pages);
 		goto out;
 	}
 	kunmap_atomic(mem);
 
-compress_again:
 	zstrm = zcomp_stream_get(zram->comp);
-	src = kmap_atomic(page);
+	src = kmap_local_page(page);
 	ret = zcomp_compress(zstrm, src, &comp_len);
-	kunmap_atomic(src);
+	kunmap_local(src);
 
 	if (unlikely(ret)) {
-		zcomp_stream_put(zram->comp);
+		zcomp_stream_put(zstrm);
 		pr_err("Compression failed! err=%d\n", ret);
-		zs_free(zram->mem_pool, handle);
 		return ret;
 	}
 
 	if (comp_len >= huge_class_size)
 		comp_len = PAGE_SIZE;
-	/*
-	 * handle allocation has 2 paths:
-	 * a) fast path is executed with preemption disabled (for
-	 *  per-cpu streams) and has __GFP_DIRECT_RECLAIM bit clear,
-	 *  since we can't sleep;
-	 * b) slow path enables preemption and attempts to allocate
-	 *  the page with __GFP_DIRECT_RECLAIM bit set. we have to
-	 *  put per-cpu compression stream and, thus, to re-do
-	 *  the compression once handle is allocated.
-	 *
-	 * if we have a 'non-null' handle here then we are coming
-	 * from the slow path and handle has already been allocated.
-	 */
-	if (!handle)
-		handle = zs_malloc(zram->mem_pool, comp_len,
-				__GFP_KSWAPD_RECLAIM |
-				__GFP_NOWARN |
-				__GFP_HIGHMEM |
-				__GFP_MOVABLE |
-				__GFP_CMA);
+	handle = zs_malloc(zram->mem_pool, comp_len,
+			   GFP_NOIO | __GFP_NOWARN | __GFP_HIGHMEM |
+			   __GFP_MOVABLE | __GFP_CMA);
 	if (!handle) {
-		zcomp_stream_put(zram->comp);
+		zcomp_stream_put(zstrm);
 		atomic64_inc(&zram->stats.writestall);
-		handle = zs_malloc(zram->mem_pool, comp_len,
-				GFP_NOIO | __GFP_HIGHMEM |
-				__GFP_MOVABLE | __GFP_CMA);
-		if (handle)
-			goto compress_again;
 		return -ENOMEM;
 	}
 
@@ -1807,7 +1782,7 @@ compress_again:
 	update_used_max(zram, alloced_pages);
 
 	if (zram->limit_pages && alloced_pages > zram->limit_pages) {
-		zcomp_stream_put(zram->comp);
+		zcomp_stream_put(zstrm);
 		zs_free(zram->mem_pool, handle);
 		return -ENOMEM;
 	}
@@ -1819,8 +1794,7 @@ compress_again:
 	if (comp_len == PAGE_SIZE)
 		kunmap_local(src);
 
-	zcomp_stream_put(zram->comp);
-	atomic64_add(comp_len, &zram->stats.compr_data_size);
+	zcomp_stream_put(zstrm);
 out:
 	/*
 	 * Free memory associated with this sector
@@ -1836,9 +1810,11 @@ out:
 	}
 
 	if (flags) {
+		atomic64_inc(&zram->stats.same_pages);
 		zram_set_flag(zram, index, flags);
 		zram_set_element(zram, index, element);
-	}  else {
+	} else {
+		atomic64_add(comp_len, &zram->stats.compr_data_size);
 		zram_set_handle(zram, index, handle);
 		zram_set_obj_size(zram, index, comp_len);
 		if (IS_ENABLED(CONFIG_ZRAM_SHENG) &&
@@ -1848,13 +1824,13 @@ out:
 			atomic64_inc(&zram->stats.lowratio_pages);
 		}
 	}
-	zram_slot_unlock(zram, index);
-
 #ifdef CONFIG_ZRAM_SHENG
 	zram_update_average(zram, atomic64_inc_return(&zram->stats.pages_stored));
 #else
 	atomic64_inc(&zram->stats.pages_stored);
 #endif
+	zram_accessed(zram, index);
+	zram_slot_unlock(zram, index);
 	return ret;
 }
 
@@ -1956,9 +1932,11 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 		ret = zram_bvec_write(zram, bvec, index, offset, bio);
 	}
 
-	zram_slot_lock(zram, index);
-	zram_accessed(zram, index);
-	zram_slot_unlock(zram, index);
+	if (!op_is_write(op) && ret >= 0) {
+		zram_slot_lock(zram, index);
+		zram_accessed(zram, index);
+		zram_slot_unlock(zram, index);
+	}
 
 	if (unlikely(ret < 0)) {
 		if (!op_is_write(op))

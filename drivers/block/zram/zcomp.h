@@ -6,7 +6,7 @@
 #ifndef _ZCOMP_H_
 #define _ZCOMP_H_
 
-#include <linux/local_lock.h>
+#include <linux/mutex.h>
 #include <linux/crypto.h>
 
 struct scatterlist;
@@ -40,7 +40,7 @@ extern const struct zcomp_ops backend_lz4hc;
 extern const struct zcomp_ops backend_zstd;
 
 struct zcomp_strm {
-	local_lock_t lock;
+	struct mutex lock;
 	void *buffer;
 	struct zcomp *comp;
 	struct zcomp_ctx ctx;
@@ -64,7 +64,7 @@ struct zcomp *zcomp_create(struct zcomp_params *params);
 void zcomp_destroy(struct zcomp *comp);
 
 struct zcomp_strm *zcomp_stream_get(struct zcomp *comp);
-void zcomp_stream_put(struct zcomp *comp);
+void zcomp_stream_put(struct zcomp_strm *zstrm);
 int zcomp_compress(struct zcomp_strm *zstrm, const void *src, unsigned int *len);
 int zcomp_decompress(struct zcomp_strm *zstrm, struct scatterlist *sg,
 		     unsigned int len, void *dst);
