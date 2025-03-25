@@ -4081,12 +4081,13 @@ static inline void util_est_update(struct cfs_rq *cfs_rq,
 		return;
 	}
 
-	/*
-	 * To avoid overestimation of actual task utilization, skip updates if
-	 * we cannot grant there is idle time in this CPU.
-	 */
-	if (task_util(p) > capacity_orig_of(cpu_of(rq_of(cfs_rq))))
+	if (sched_feat(UTIL_EST_DECAY) && ue.ewma > ue.enqueued) {
+		/* A contended task did not get all of its requested CPU time. */
+		if (ue.enqueued + UTIL_EST_MARGIN < READ_ONCE(p->se.avg.runnable_avg))
+			goto done;
+	} else if (ue.enqueued > capacity_orig_of(cpu_of(rq_of(cfs_rq)))) {
 		return;
+	}
 
 	/*
 	 * Update Task's estimated utilization
