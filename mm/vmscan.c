@@ -7048,7 +7048,8 @@ restart:
 			sc.priority--;
 	} while (sc.priority >= 1);
 
-	if (!sc.nr_reclaimed)
+	/* Boosted reclaim can stop before reaching the normal watermark. */
+	if (!sc.nr_reclaimed && !boosted)
 		pgdat->kswapd_failures++;
 
 out:
