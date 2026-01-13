@@ -50,6 +50,7 @@
 #include <linux/types.h>
 #include <linux/debugfs.h>
 #include <linux/zsmalloc.h>
+#include <linux/scatterlist.h>
 #include <linux/zpool.h>
 #include <linux/mount.h>
 #include <linux/pseudo_fs.h>
@@ -1317,6 +1318,26 @@ void zs_obj_write(struct zs_pool *pool, unsigned long handle,
 	zs_obj_end(handle);
 }
 EXPORT_SYMBOL_GPL(zs_obj_write);
+
+void zs_obj_read_sg_begin(struct zs_pool *pool, unsigned long handle,
+			  struct scatterlist *sg, size_t len)
+{
+	unsigned int offset;
+	struct page *page = zs_obj_begin(pool, handle, len, &offset);
+	size_t first = min_t(size_t, len, PAGE_SIZE - offset);
+
+	sg_init_table(sg, len > first ? 2 : 1);
+	sg_set_page(sg, page, first, offset);
+	if (len > first)
+		sg_set_page(sg_next(sg), get_next_page(page), len - first, 0);
+}
+EXPORT_SYMBOL_GPL(zs_obj_read_sg_begin);
+
+void zs_obj_read_sg_end(struct zs_pool *pool, unsigned long handle)
+{
+	zs_obj_end(handle);
+}
+EXPORT_SYMBOL_GPL(zs_obj_read_sg_end);
 
 /**
  * zs_huge_class_size() - Returns the size (in bytes) of the first huge

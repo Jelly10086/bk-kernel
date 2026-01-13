@@ -4,6 +4,8 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/scatterlist.h>
+#include <linux/highmem.h>
 #include <linux/string.h>
 #include <linux/err.h>
 #include <linux/slab.h>
@@ -154,12 +156,26 @@ int zcomp_compress(struct zcomp_strm *zstrm, const void *src, unsigned int *len)
 	return comp->ops->compress(&comp->params, &zstrm->ctx, src, zstrm->buffer, len);
 }
 
-int zcomp_decompress(struct zcomp_strm *zstrm, const void *src,
+int zcomp_decompress(struct zcomp_strm *zstrm, struct scatterlist *sg,
 		     unsigned int len, void *dst)
 {
 	struct zcomp *comp = zstrm->comp;
+	void *base, *src;
+	int ret;
 
-	return comp->ops->decompress(&comp->params, &zstrm->ctx, src, len, dst);
+	if (!sg_is_last(sg)) {
+		src = zstrm->buffer;
+		memcpy_from_page(src, sg_page(sg), sg->offset, sg->length);
+		memcpy_from_page(src + sg->length, sg_page(sg_next(sg)), 0,
+				 len - sg->length);
+		return comp->ops->decompress(&comp->params, &zstrm->ctx, src, len, dst);
+	}
+
+	base = kmap_local_page(sg_page(sg));
+	ret = comp->ops->decompress(&comp->params, &zstrm->ctx,
+				   base + sg->offset, len, dst);
+	kunmap_local(base);
+	return ret;
 }
 
 int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)

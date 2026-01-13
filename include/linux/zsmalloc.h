@@ -39,6 +39,7 @@ struct zs_pool_stats {
 };
 
 struct zs_pool;
+struct scatterlist;
 
 struct zs_pool *zs_create_pool(const char *name);
 void zs_destroy_pool(struct zs_pool *pool);
@@ -55,6 +56,11 @@ void zs_unmap_object(struct zs_pool *pool, unsigned long handle);
 /* Serialize object replacement and free against all accesses. */
 void zs_obj_write(struct zs_pool *pool, unsigned long handle,
 		  const void *src, size_t len);
+
+/* Supply two entries. Keep the handle alive through zs_obj_read_sg_end(). */
+void zs_obj_read_sg_begin(struct zs_pool *pool, unsigned long handle,
+			  struct scatterlist *sg, size_t len);
+void zs_obj_read_sg_end(struct zs_pool *pool, unsigned long handle);
 
 unsigned long zs_get_total_pages(struct zs_pool *pool);
 unsigned long zs_compact(struct zs_pool *pool);

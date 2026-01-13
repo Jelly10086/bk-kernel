@@ -8,6 +8,8 @@
 
 #include <linux/local_lock.h>
 
+struct scatterlist;
+
 struct zcomp_params {
 	const char *name;
 	int level;
@@ -54,6 +56,6 @@ void zcomp_destroy(struct zcomp *comp);
 struct zcomp_strm *zcomp_stream_get(struct zcomp *comp);
 void zcomp_stream_put(struct zcomp *comp);
 int zcomp_compress(struct zcomp_strm *zstrm, const void *src, unsigned int *len);
-int zcomp_decompress(struct zcomp_strm *zstrm, const void *src,
+int zcomp_decompress(struct zcomp_strm *zstrm, struct scatterlist *sg,
 		     unsigned int len, void *dst);
 #endif
