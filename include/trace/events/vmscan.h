@@ -32,6 +32,31 @@
 	(RECLAIM_WB_ASYNC) \
 	)
 
+TRACE_EVENT(mm_vmscan_kswapd_clear_hopeless,
+
+	TP_PROTO(int nid, int failures, bool pcp, bool kswapd),
+
+	TP_ARGS(nid, failures, pcp, kswapd),
+
+	TP_STRUCT__entry(
+		__field(int, nid)
+		__field(int, failures)
+		__field(bool, pcp)
+		__field(bool, kswapd)
+	),
+
+	TP_fast_assign(
+		__entry->nid = nid;
+		__entry->failures = failures;
+		__entry->pcp = pcp;
+		__entry->kswapd = kswapd;
+	),
+
+	TP_printk("nid=%d failures=%d reason=%s", __entry->nid,
+		  __entry->failures, __entry->pcp ? "PCP" :
+		  __entry->kswapd ? "KSWAPD" : "DIRECT")
+);
+
 TRACE_EVENT(mm_vmscan_kswapd_sleep,
 
 	TP_PROTO(int nid),

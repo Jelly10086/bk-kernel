@@ -124,6 +124,8 @@ extern unsigned long highest_memmap_pfn;
  */
 #define MAX_RECLAIM_RETRIES 16
 
+void kswapd_clear_failures(pg_data_t *pgdat, bool pcp);
+
 /*
  * in mm/vmscan.c:
  */

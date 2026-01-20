@@ -3602,6 +3602,11 @@ static void free_unref_page_commit(struct zone *zone, struct per_cpu_pages *pcp,
 		int batch = READ_ONCE(pcp->batch);
 
 		free_pcppages_bulk(zone, nr_pcp_free(pcp, high, batch), pcp);
+		if (unlikely(READ_ONCE(zone->zone_pgdat->kswapd_failures) >=
+			     MAX_RECLAIM_RETRIES) &&
+		    zone_watermark_ok(zone, 0, high_wmark_pages(zone),
+				      ZONE_MOVABLE, 0))
+			kswapd_clear_failures(zone->zone_pgdat, true);
 	}
 }
 
@@ -6435,7 +6440,7 @@ void show_free_areas(unsigned int filter, nodemask_t *nodemask)
 			node_page_state(pgdat, NR_KERNEL_SCS_KB),
 #endif
 			K(node_page_state(pgdat, NR_PAGETABLE)),
-			pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES ?
+			READ_ONCE(pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES ?
 				"yes" : "no");
 	}
 

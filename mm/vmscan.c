@@ -6026,6 +6026,17 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc,
 	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, partial)));
 }
 
+static bool pgdat_balanced(pg_data_t *pgdat, int order, int highest_zoneidx);
+
+void kswapd_clear_failures(pg_data_t *pgdat, bool pcp)
+{
+	int failures = xchg(&pgdat->kswapd_failures, 0);
+
+	if (failures)
+		trace_mm_vmscan_kswapd_clear_hopeless(pgdat->node_id, failures,
+						      pcp, current_is_kswapd());
+}
+
 static void shrink_node(pg_data_t *pgdat, struct scan_control *sc,
 			bool memcg_full_walk)
 {
@@ -6122,14 +6133,10 @@ again:
 				    sc))
 		goto again;
 
-	/*
-	 * Kswapd gives up on balancing particular nodes after too
-	 * many failures to reclaim anything from them and goes to
-	 * sleep. On reclaim progress, reset the failure counter. A
-	 * successful direct reclaim run will revive a dormant kswapd.
-	 */
-	if (reclaimable)
-		pgdat->kswapd_failures = 0;
+	/* Local memcg progress need not have relieved node pressure. */
+	if (reclaimable && READ_ONCE(pgdat->kswapd_failures) &&
+	    pgdat_balanced(pgdat, sc->order, sc->reclaim_idx))
+		kswapd_clear_failures(pgdat, false);
 }
 
 /*
@@ -6404,7 +6411,7 @@ static bool allow_direct_reclaim(pg_data_t *pgdat)
 	int i;
 	bool wmark_ok;
 
-	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES)
+	if (READ_ONCE(pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES)
 		return true;
 
 	for (i = 0; i <= ZONE_NORMAL; i++) {
@@ -6780,7 +6787,7 @@ static bool prepare_kswapd_sleep(pg_data_t *pgdat, int order,
 		wake_up_all(&pgdat->pfmemalloc_wait);
 
 	/* Hopeless node, leave it to direct reclaim */
-	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES)
+	if (READ_ONCE(pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES)
 		return true;
 
 	if (pgdat_balanced(pgdat, order, highest_zoneidx)) {
@@ -7049,8 +7056,11 @@ restart:
 	} while (sc.priority >= 1);
 
 	/* Boosted reclaim can stop before reaching the normal watermark. */
-	if (!sc.nr_reclaimed && !boosted)
-		pgdat->kswapd_failures++;
+	if (!sc.nr_reclaimed && !boosted) {
+		int failures = READ_ONCE(pgdat->kswapd_failures);
+
+		cmpxchg(&pgdat->kswapd_failures, failures, failures + 1);
+	}
 
 out:
 	clear_reclaim_active(pgdat, highest_zoneidx);
@@ -7316,7 +7326,7 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 		return;
 
 	/* Hopeless node, leave it to direct reclaim if possible */
-	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES ||
+	if (READ_ONCE(pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES ||
 	    (pgdat_balanced(pgdat, order, highest_zoneidx) &&
 	     !pgdat_watermark_boosted(pgdat, highest_zoneidx))) {
 		/*
