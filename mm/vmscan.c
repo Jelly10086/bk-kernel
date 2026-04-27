@@ -4182,10 +4182,9 @@ done:
 	return true;
 }
 
-static bool try_to_inc_min_seq(struct lruvec *lruvec, bool can_swap)
+static void try_to_inc_min_seq(struct lruvec *lruvec, bool can_swap)
 {
 	int gen, type, zone;
-	bool success = false;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	DEFINE_MIN_SEQ(lruvec);
 
@@ -4219,10 +4218,7 @@ next:
 
 		reset_ctrl_pos(lruvec, type, true);
 		WRITE_ONCE(lrugen->min_seq[type], min_seq[type]);
-		success = true;
 	}
-
-	return success;
 }
 
 static void inc_max_seq(struct lruvec *lruvec, bool can_swap, bool full_scan)
@@ -4775,7 +4771,8 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 				skipped += delta;
 			}
 
-			if (!--remaining || max(isolated, skipped) >= MIN_LRU_BATCH)
+			remaining -= min(remaining, delta);
+			if (!remaining || max(isolated, skipped) >= MIN_LRU_BATCH)
 				break;
 		}
 
@@ -4797,12 +4794,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 	__count_memcg_events(memcg, PGREFILL, sorted);
 	__count_vm_events(PGSCAN_ANON + type, isolated);
 
-	/*
-	 * There might not be eligible pages due to reclaim_idx, may_unmap and
-	 * may_writepage. Check the remaining to prevent livelock if it's not
-	 * making progress.
-	 */
-	return isolated || !remaining ? scanned : 0;
+	return scanned;
 }
 
 static int get_tier_idx(struct lruvec *lruvec, int type)
@@ -4914,12 +4906,10 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 
 	spin_lock_irq(&lruvec->lru_lock);
 
+	try_to_inc_min_seq(lruvec, swappiness);
 	scanned = isolate_pages(lruvec, sc, swappiness, &type, &list, nr_to_scan);
-
-	scanned += try_to_inc_min_seq(lruvec, swappiness);
-
-	if (get_nr_gens(lruvec, !swappiness) == MIN_NR_GENS)
-		scanned = 0;
+	if (scanned)
+		try_to_inc_min_seq(lruvec, swappiness);
 
 	spin_unlock_irq(&lruvec->lru_lock);
 
@@ -5108,7 +5098,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 	remaining = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
 	while (remaining) {
-		int delta, batch = min_t(unsigned long, remaining, MAX_LRU_BATCH);
+		int delta, batch = min_t(unsigned long, remaining, MIN_LRU_BATCH);
 
 		if (mem_cgroup_below_min(memcg) ||
 		    (mem_cgroup_below_low(memcg) && !sc->memcg_low_reclaim))
@@ -5556,14 +5546,19 @@ static int run_aging(struct lruvec *lruvec, unsigned long seq, struct scan_contr
 static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_control *sc,
 			int swappiness, unsigned long nr_to_reclaim)
 {
+	unsigned long budget;
 	DEFINE_MAX_SEQ(lruvec);
+	DEFINE_MIN_SEQ(lruvec);
 
 	if (seq + MIN_NR_GENS > max_seq)
 		return -EINVAL;
 
 	sc->nr_reclaimed = 0;
+	/* A debugfs request may have an unlimited reclaim target. */
+	should_run_aging(lruvec, max_seq, min_seq, sc, swappiness, &budget);
 
 	while (!signal_pending(current)) {
+		int scanned;
 		DEFINE_MIN_SEQ(lruvec);
 
 		if (seq < min_seq[!swappiness])
@@ -5572,10 +5567,14 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 		if (sc->nr_reclaimed >= nr_to_reclaim)
 			return 0;
 
-		if (!evict_pages(lruvec, sc, swappiness, NULL,
-				 min_t(unsigned long, nr_to_reclaim - sc->nr_reclaimed,
-				       MAX_LRU_BATCH)))
+		if (!budget)
 			return 0;
+		scanned = evict_pages(lruvec, sc, swappiness, NULL,
+				      min3(budget, nr_to_reclaim - sc->nr_reclaimed,
+					   (unsigned long)MAX_LRU_BATCH));
+		if (!scanned || scanned >= budget)
+			return 0;
+		budget -= scanned;
 
 		cond_resched();
 	}
