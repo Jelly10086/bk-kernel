@@ -4730,7 +4730,7 @@ bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_control 
 EXPORT_SYMBOL_GPL(isolate_page);
 
 static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
-		      int type, int tier, struct list_head *list)
+		      int type, int tier, struct list_head *list, int remaining)
 {
 	int i;
 	int gen;
@@ -4738,7 +4738,6 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 	int sorted = 0;
 	int scanned = 0;
 	int isolated = 0;
-	int remaining = MAX_LRU_BATCH;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
@@ -4855,7 +4854,7 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness, int *tier_idx
 }
 
 static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
-			 int *type_scanned, struct list_head *list)
+			 int *type_scanned, struct list_head *list, int nr_to_scan)
 {
 	int i;
 	int type;
@@ -4883,7 +4882,7 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
 
-		scanned = scan_pages(lruvec, sc, type, tier, list);
+		scanned = scan_pages(lruvec, sc, type, tier, list, nr_to_scan);
 		if (scanned)
 			break;
 
@@ -4897,7 +4896,7 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 }
 
 static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
-		       bool *need_swapping)
+		       bool *need_swapping, int nr_to_scan)
 {
 	int type;
 	int scanned;
@@ -4915,7 +4914,7 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	scanned = isolate_pages(lruvec, sc, swappiness, &type, &list);
+	scanned = isolate_pages(lruvec, sc, swappiness, &type, &list, nr_to_scan);
 
 	scanned += try_to_inc_min_seq(lruvec, swappiness);
 
@@ -5027,7 +5026,7 @@ static unsigned long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *
 	if (current_is_kswapd())
 		return 0;
 
-	if (try_to_inc_max_seq(lruvec, max_seq, sc, can_swap, false))
+	if (nr_to_scan && try_to_inc_max_seq(lruvec, max_seq, sc, can_swap, false))
 		return nr_to_scan;
 done:
 	return min_seq[!can_swap] + MIN_NR_GENS <= max_seq ? nr_to_scan : 0;
@@ -5092,8 +5091,10 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	struct blk_plug plug;
 	bool need_aging = false;
 	bool need_swapping = false;
-	unsigned long scanned = 0;
+	unsigned long remaining;
 	unsigned long reclaimed = sc->nr_reclaimed;
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	int swappiness = get_swappiness(lruvec, sc);
 	DEFINE_MAX_SEQ(lruvec);
 
 	lru_add_drain();
@@ -5102,30 +5103,24 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 	set_mm_walk(lruvec_pgdat(lruvec));
 
-	while (true) {
-		int delta;
-		int swappiness;
-		unsigned long nr_to_scan;
+	if (!sc->may_swap)
+		swappiness = !cgroup_reclaim(sc) && swappiness;
 
-		if (sc->may_swap)
-			swappiness = get_swappiness(lruvec, sc);
-		else if (!cgroup_reclaim(sc) && get_swappiness(lruvec, sc))
-			swappiness = 1;
-		else
-			swappiness = 0;
+	remaining = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
+	while (remaining) {
+		int delta, batch = min_t(unsigned long, remaining, MAX_LRU_BATCH);
 
-		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
-		if (!nr_to_scan)
-			goto done;
-
-		delta = evict_pages(lruvec, sc, swappiness, &need_swapping);
-		if (!delta)
-			goto done;
-
-		scanned += delta;
-		if (scanned >= nr_to_scan)
+		if (mem_cgroup_below_min(memcg) ||
+		    (mem_cgroup_below_low(memcg) && !sc->memcg_low_reclaim))
 			break;
 
+		delta = evict_pages(lruvec, sc, swappiness, &need_swapping, batch);
+		if (!delta || delta >= remaining)
+			break;
+
+		remaining -= delta;
+		if (swappiness && !get_swappiness(lruvec, sc))
+			break;
 		if (should_abort_scan(lruvec, max_seq, sc, need_swapping))
 			break;
 
@@ -5135,7 +5130,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	/* see the comment in lru_gen_age_node() */
 	if (sc->nr_reclaimed - reclaimed >= MIN_LRU_BATCH && !need_aging)
 		sc->memcgs_need_aging = false;
-done:
+
 	clear_mm_walk();
 
 	blk_finish_plug(&plug);
@@ -5577,7 +5572,9 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 		if (sc->nr_reclaimed >= nr_to_reclaim)
 			return 0;
 
-		if (!evict_pages(lruvec, sc, swappiness, NULL))
+		if (!evict_pages(lruvec, sc, swappiness, NULL,
+				 min_t(unsigned long, nr_to_reclaim - sc->nr_reclaimed,
+				       MAX_LRU_BATCH)))
 			return 0;
 
 		cond_resched();
