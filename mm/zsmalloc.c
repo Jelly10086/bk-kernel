@@ -916,19 +916,12 @@ unlock:
 	return 0;
 }
 
-static void __free_zspage(struct zs_pool *pool, struct size_class *class,
-				struct zspage *zspage)
+static void release_zspage(struct zs_pool *pool, struct zspage *zspage)
 {
 	struct page *page, *next;
-	enum fullness_group fg;
-	unsigned int class_idx;
-
-	get_zspage_mapping(zspage, &class_idx, &fg);
-
-	assert_spin_locked(&class->lock);
 
 	VM_BUG_ON(get_zspage_inuse(zspage));
-	VM_BUG_ON(fg != ZS_EMPTY);
+	VM_BUG_ON(zspage->fullness != ZS_EMPTY);
 
 	next = page = get_first_page(zspage);
 	do {
@@ -942,13 +935,17 @@ static void __free_zspage(struct zs_pool *pool, struct size_class *class,
 	} while (page != NULL);
 
 	cache_free_zspage(pool, zspage);
+}
 
+static void account_free_zspage(struct zs_pool *pool, struct size_class *class)
+{
+	assert_spin_locked(&class->lock);
 	zs_stat_dec(class, OBJ_ALLOCATED, class->objs_per_zspage);
 	atomic_long_sub(class->pages_per_zspage,
 					&pool->pages_allocated);
 }
 
-static void free_zspage(struct zs_pool *pool, struct size_class *class,
+static bool detach_zspage(struct zs_pool *pool, struct size_class *class,
 				struct zspage *zspage)
 {
 	VM_BUG_ON(get_zspage_inuse(zspage));
@@ -956,11 +953,12 @@ static void free_zspage(struct zs_pool *pool, struct size_class *class,
 
 	if (!trylock_zspage(zspage)) {
 		kick_deferred_free(pool);
-		return;
+		return false;
 	}
 
 	remove_zspage(class, zspage, ZS_EMPTY);
-	__free_zspage(pool, class, zspage);
+	account_free_zspage(pool, class);
+	return true;
 }
 
 /* Initialize a newly allocated zspage */
@@ -1494,7 +1492,7 @@ void zs_free(struct zs_pool *pool, unsigned long handle)
 	int class_idx;
 	struct size_class *class;
 	enum fullness_group fullness;
-	bool isolated;
+	bool release = false;
 
 	if (unlikely(!handle))
 		return;
@@ -1512,20 +1510,13 @@ void zs_free(struct zs_pool *pool, unsigned long handle)
 	spin_lock(&class->lock);
 	obj_free(class, obj);
 	fullness = fix_fullness_group(class, zspage);
-	if (fullness != ZS_EMPTY) {
-		migrate_read_unlock(zspage);
-		goto out;
-	}
-
-	isolated = is_zspage_isolated(zspage);
 	migrate_read_unlock(zspage);
-	/* If zspage is isolated, zs_page_putback will free the zspage */
-	if (likely(!isolated))
-		free_zspage(pool, class, zspage);
-out:
-
+	if (fullness == ZS_EMPTY && !is_zspage_isolated(zspage))
+		release = detach_zspage(pool, class, zspage);
 	spin_unlock(&class->lock);
 	unpin_tag(handle);
+	if (release)
+		release_zspage(pool, zspage);
 	cache_free_handle(pool, handle);
 }
 EXPORT_SYMBOL_GPL(zs_free);
@@ -2171,8 +2162,10 @@ static void async_free_zspage(struct work_struct *work)
 		VM_BUG_ON(fullness != ZS_EMPTY);
 		class = pool->size_class[class_idx];
 		spin_lock(&class->lock);
-		__free_zspage(pool, class, zspage);
+		zs_stat_dec(class, ZS_EMPTY, 1);
+		account_free_zspage(pool, class);
 		spin_unlock(&class->lock);
+		release_zspage(pool, zspage);
 	}
 };
 
@@ -2240,8 +2233,9 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 			break;
 
 		moved = migrate_zspage(class, src, dst);
-		if (putback_zspage(class, src) == ZS_EMPTY) {
-			free_zspage(pool, class, src);
+		if (putback_zspage(class, src) == ZS_EMPTY &&
+		    detach_zspage(pool, class, src)) {
+			release_zspage(pool, src);
 			pages_freed += class->pages_per_zspage;
 		}
 
