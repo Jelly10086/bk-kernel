@@ -4105,6 +4105,19 @@ static void clear_mm_walk(void)
 		kfree(walk);
 }
 
+static void flush_lru_batch(struct list_head *head, struct list_head **last,
+			    struct list_head *target)
+{
+	LIST_HEAD(batch);
+
+	if (!*last)
+		return;
+
+	list_cut_position(&batch, head, *last);
+	list_splice_tail(&batch, target);
+	*last = NULL;
+}
+
 static bool inc_min_seq(struct lruvec *lruvec, int type, bool can_swap)
 {
 	int zone;
@@ -4122,10 +4135,12 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, bool can_swap)
 
 	for (zone = 0; zone < MAX_NR_ZONES; zone++) {
 		struct list_head *head = &lrugen->lists[old_gen][type][zone];
+		struct list_head *target = &lrugen->lists[target_gen][type][zone];
+		struct list_head *pos = head->next, *last = NULL;
 		long delta = 0;
 
-		while (!list_empty(head)) {
-			struct page *page = lru_to_page(head);
+		while (pos != head) {
+			struct page *page = list_entry(pos, struct page, lru);
 			bool increased;
 			int new_gen;
 
@@ -4134,14 +4149,23 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, bool can_swap)
 			VM_WARN_ON_ONCE_PAGE(page_is_file_lru(page) != type, page);
 			VM_WARN_ON_ONCE_PAGE(page_zonenum(page) != zone, page);
 
+			pos = pos->next;
+			if (pos != head)
+				prefetchw(&list_entry(pos, struct page, lru)->flags);
 			new_gen = __page_inc_gen(page, old_gen, false, &increased);
-			list_move_tail(&page->lru, &lrugen->lists[new_gen][type][zone]);
-			if (increased)
+			if (increased) {
 				delta += thp_nr_pages(page);
+				last = &page->lru;
+			} else {
+				/* Aging promoted this page independently of the batch. */
+				flush_lru_batch(head, &last, target);
+				list_move(&page->lru, &lrugen->lists[new_gen][type][zone]);
+			}
 			if (!--remaining)
 				break;
 		}
 
+		flush_lru_batch(head, &last, target);
 		if (delta) {
 			WRITE_ONCE(lrugen->nr_pages[old_gen][type][zone],
 				   lrugen->nr_pages[old_gen][type][zone] - delta);
