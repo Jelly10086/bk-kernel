@@ -3524,12 +3524,10 @@ static int page_update_gen(struct page *page, int gen, int *type)
 	return ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 }
 
-/* protect pages accessed multiple times through file descriptors */
-static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaiming)
+static int __page_inc_gen(struct page *page, int old_gen, bool reclaiming,
+			  bool *increased)
 {
-	int type = page_is_file_lru(page);
-	struct lru_gen_struct *lrugen = &lruvec->lrugen;
-	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
+	int new_gen;
 	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
 
 	VM_WARN_ON_ONCE_PAGE(!(old_flags & LRU_GEN_MASK), page);
@@ -3537,8 +3535,10 @@ static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaimin
 	do {
 		new_gen = ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 		/* page_update_gen() has promoted this page? */
-		if (new_gen >= 0 && new_gen != old_gen)
+		if (new_gen >= 0 && new_gen != old_gen) {
+			*increased = false;
 			return new_gen;
+		}
 
 		new_gen = (old_gen + 1) % MAX_NR_GENS;
 
@@ -3549,7 +3549,19 @@ static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaimin
 			new_flags |= BIT(PG_reclaim);
 	} while (!try_cmpxchg(&page->flags, &old_flags, new_flags));
 
-	lru_gen_update_size(lruvec, page, old_gen, new_gen);
+	*increased = true;
+	return new_gen;
+}
+
+static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaiming)
+{
+	int type = page_is_file_lru(page);
+	int old_gen = lru_gen_from_seq(lruvec->lrugen.min_seq[type]);
+	bool increased;
+	int new_gen = __page_inc_gen(page, old_gen, reclaiming, &increased);
+
+	if (increased)
+		lru_gen_update_size(lruvec, page, old_gen, new_gen);
 
 	return new_gen;
 }
@@ -4098,29 +4110,46 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, bool can_swap)
 	int zone;
 	int remaining = MAX_LRU_BATCH;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
-	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
+	int old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
+	int target_gen = (old_gen + 1) % MAX_NR_GENS;
 
 	if (type == LRU_GEN_ANON && !can_swap)
 		goto done;
 
-	/* prevent cold/hot inversion if full_scan is true */
+	VM_WARN_ON_ONCE(get_nr_gens(lruvec, type) != MAX_NR_GENS);
+	VM_WARN_ON_ONCE(lru_gen_is_active(lruvec, old_gen) !=
+			lru_gen_is_active(lruvec, target_gen));
+
 	for (zone = 0; zone < MAX_NR_ZONES; zone++) {
 		struct list_head *head = &lrugen->lists[old_gen][type][zone];
+		long delta = 0;
 
 		while (!list_empty(head)) {
 			struct page *page = lru_to_page(head);
+			bool increased;
+			int new_gen;
 
 			VM_WARN_ON_ONCE_PAGE(PageUnevictable(page), page);
 			VM_WARN_ON_ONCE_PAGE(PageActive(page), page);
 			VM_WARN_ON_ONCE_PAGE(page_is_file_lru(page) != type, page);
 			VM_WARN_ON_ONCE_PAGE(page_zonenum(page) != zone, page);
 
-			new_gen = page_inc_gen(lruvec, page, false);
+			new_gen = __page_inc_gen(page, old_gen, false, &increased);
 			list_move_tail(&page->lru, &lrugen->lists[new_gen][type][zone]);
-
+			if (increased)
+				delta += thp_nr_pages(page);
 			if (!--remaining)
-				return false;
+				break;
 		}
+
+		if (delta) {
+			WRITE_ONCE(lrugen->nr_pages[old_gen][type][zone],
+				   lrugen->nr_pages[old_gen][type][zone] - delta);
+			WRITE_ONCE(lrugen->nr_pages[target_gen][type][zone],
+				   lrugen->nr_pages[target_gen][type][zone] + delta);
+		}
+		if (!remaining)
+			return false;
 	}
 done:
 	reset_ctrl_pos(lruvec, type, true);
