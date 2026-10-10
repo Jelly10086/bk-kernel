@@ -404,9 +404,7 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 			deactivate_page(page);
 huge_unlock:
 		spin_unlock(ptl);
-		if (pageout)
-			reclaim_pages(&page_list);
-		return 0;
+		goto out;
 	}
 
 regular_page:
