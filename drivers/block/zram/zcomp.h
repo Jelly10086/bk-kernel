@@ -10,6 +10,7 @@
 #include <linux/crypto.h>
 
 struct scatterlist;
+struct page;
 
 struct zcomp_params {
 	char name[CRYPTO_MAX_ALG_NAME];
@@ -21,12 +22,14 @@ struct zcomp_params {
 
 struct zcomp_ctx {
 	void *context;
+	void *workspace;
 };
 
 struct zcomp_ops {
 	int (*setup)(struct zcomp_params *params);
 	void (*release)(struct zcomp_params *params);
 	int (*create)(const struct zcomp_params *params, struct zcomp_ctx *ctx);
+	int (*create_decode)(const struct zcomp_params *params, struct zcomp_ctx *ctx);
 	void (*destroy)(struct zcomp_ctx *ctx);
 	int (*compress)(const struct zcomp_params *params, struct zcomp_ctx *ctx,
 			const void *src, void *dst, unsigned int *len);
@@ -48,6 +51,7 @@ struct zcomp_strm {
 
 struct zcomp {
 	struct zcomp_strm __percpu *stream;
+	struct zcomp_strm __percpu *dstream;
 	const struct zcomp_ops *ops;
 	const struct zcomp_params *params;
 	struct hlist_node node;
@@ -66,6 +70,6 @@ void zcomp_destroy(struct zcomp *comp);
 struct zcomp_strm *zcomp_stream_get(struct zcomp *comp);
 void zcomp_stream_put(struct zcomp_strm *zstrm);
 int zcomp_compress(struct zcomp_strm *zstrm, const void *src, unsigned int *len);
-int zcomp_decompress(struct zcomp_strm *zstrm, struct scatterlist *sg,
-		     unsigned int len, void *dst);
+int zcomp_decompress(struct zcomp *comp, struct scatterlist *sg,
+		     unsigned int len, struct page *page);
 #endif

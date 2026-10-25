@@ -49,6 +49,7 @@ static int crypto_decompress(const struct zcomp_params *params, struct zcomp_ctx
 
 static const struct zcomp_ops crypto_ops = {
 	.create = crypto_create,
+	.create_decode = crypto_create,
 	.destroy = crypto_destroy,
 	.compress = crypto_compress,
 	.decompress = crypto_decompress,
@@ -92,23 +93,29 @@ static const struct zcomp_ops *lookup_backend(const char *name)
 
 static void zcomp_strm_free(struct zcomp_strm *zstrm)
 {
-	zstrm->comp->ops->destroy(&zstrm->ctx);
+	if (zstrm->ctx.context)
+		zstrm->comp->ops->destroy(&zstrm->ctx);
 	memset(&zstrm->ctx, 0, sizeof(zstrm->ctx));
 	vfree(zstrm->buffer);
 	zstrm->buffer = NULL;
 }
 
-static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp)
+static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp, bool decode)
 {
-	int ret;
+	int ret = 0;
 
 	zstrm->comp = comp;
-	ret = comp->ops->create(comp->params, &zstrm->ctx);
-	if (ret)
+	if (!decode)
+		ret = comp->ops->create(comp->params, &zstrm->ctx);
+	else if (comp->ops->create_decode)
+		ret = comp->ops->create_decode(comp->params, &zstrm->ctx);
+	if (ret) {
+		memset(&zstrm->ctx, 0, sizeof(zstrm->ctx));
 		return ret;
+	}
 
 	/* Crypto backends may expand an incompressible page. */
-	zstrm->buffer = vzalloc(2 * PAGE_SIZE);
+	zstrm->buffer = vzalloc(decode ? PAGE_SIZE : 2 * PAGE_SIZE);
 	if (!zstrm->buffer) {
 		zcomp_strm_free(zstrm);
 		return -ENOMEM;
@@ -139,10 +146,10 @@ ssize_t zcomp_available_show(const char *comp, char *buf)
 	return sz + sysfs_emit_at(buf, sz, "\n");
 }
 
-struct zcomp_strm *zcomp_stream_get(struct zcomp *comp)
+static struct zcomp_strm *get_stream(struct zcomp_strm __percpu *stream)
 {
 	for (;;) {
-		struct zcomp_strm *zstrm = raw_cpu_ptr(comp->stream);
+		struct zcomp_strm *zstrm = raw_cpu_ptr(stream);
 
 		/* Hotplug may tear down the old CPU between lookup and lock. */
 		mutex_lock(&zstrm->lock);
@@ -150,6 +157,11 @@ struct zcomp_strm *zcomp_stream_get(struct zcomp *comp)
 			return zstrm;
 		mutex_unlock(&zstrm->lock);
 	}
+}
+
+struct zcomp_strm *zcomp_stream_get(struct zcomp *comp)
+{
+	return get_stream(comp->stream);
 }
 
 void zcomp_stream_put(struct zcomp_strm *zstrm)
@@ -165,72 +177,101 @@ int zcomp_compress(struct zcomp_strm *zstrm, const void *src, unsigned int *len)
 	return comp->ops->compress(comp->params, &zstrm->ctx, src, zstrm->buffer, len);
 }
 
-int zcomp_decompress(struct zcomp_strm *zstrm, struct scatterlist *sg,
-		     unsigned int len, void *dst)
+static int decode_page(struct zcomp *comp, struct zcomp_ctx *ctx, void *buffer,
+		       struct scatterlist *sg, unsigned int len, struct page *page)
 {
-	struct zcomp *comp = zstrm->comp;
-	void *base, *src;
+	void *base = NULL, *src, *dst;
 	int ret;
 
-	if (!sg_is_last(sg)) {
-		src = zstrm->buffer;
+	if (sg_is_last(sg)) {
+		base = kmap_local_page(sg_page(sg));
+		src = base + sg->offset;
+	} else {
+		src = buffer;
 		memcpy_from_page(src, sg_page(sg), sg->offset, sg->length);
 		memcpy_from_page(src + sg->length, sg_page(sg_next(sg)), 0,
 				 len - sg->length);
-		return comp->ops->decompress(comp->params, &zstrm->ctx, src, len, dst);
 	}
 
-	base = kmap_local_page(sg_page(sg));
-	ret = comp->ops->decompress(comp->params, &zstrm->ctx,
-				   base + sg->offset, len, dst);
-	kunmap_local(base);
+	dst = kmap_local_page(page);
+	ret = comp->ops->decompress(comp->params, ctx, src, len, dst);
+	kunmap_local(dst);
+	if (base)
+		kunmap_local(base);
+	return ret;
+}
+
+int zcomp_decompress(struct zcomp *comp, struct scatterlist *sg,
+		     unsigned int len, struct page *page)
+{
+	struct zcomp_strm *strm = get_stream(comp->dstream);
+	int ret;
+
+	ret = decode_page(comp, &strm->ctx, strm->buffer, sg, len, page);
+	zcomp_stream_put(strm);
+	return ret;
+}
+
+static void free_stream(struct zcomp_strm *strm)
+{
+	mutex_lock(&strm->lock);
+	zcomp_strm_free(strm);
+	mutex_unlock(&strm->lock);
+}
+
+static int init_stream(struct zcomp_strm *strm, struct zcomp *comp, bool decode)
+{
+	int ret;
+
+	mutex_lock(&strm->lock);
+	ret = zcomp_strm_init(strm, comp, decode);
+	mutex_unlock(&strm->lock);
 	return ret;
 }
 
 int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)
 {
 	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
-	struct zcomp_strm *zstrm;
+	struct zcomp_strm *writer = per_cpu_ptr(comp->stream, cpu);
 	int ret;
 
-	zstrm = per_cpu_ptr(comp->stream, cpu);
-	mutex_lock(&zstrm->lock);
-	ret = zcomp_strm_init(zstrm, comp);
-	mutex_unlock(&zstrm->lock);
+	ret = init_stream(writer, comp, false);
 	if (ret)
-		pr_err("Can't allocate a compression stream\n");
+		return ret;
+	ret = init_stream(per_cpu_ptr(comp->dstream, cpu), comp, true);
+	if (ret)
+		free_stream(writer);
 	return ret;
 }
 
 int zcomp_cpu_dead(unsigned int cpu, struct hlist_node *node)
 {
 	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
-	struct zcomp_strm *zstrm;
 
-	zstrm = per_cpu_ptr(comp->stream, cpu);
-	mutex_lock(&zstrm->lock);
-	zcomp_strm_free(zstrm);
-	mutex_unlock(&zstrm->lock);
+	free_stream(per_cpu_ptr(comp->dstream, cpu));
+	free_stream(per_cpu_ptr(comp->stream, cpu));
 	return 0;
 }
 
 static int zcomp_init(struct zcomp *comp)
 {
-	int ret, cpu;
+	int ret = -ENOMEM, cpu;
 
 	comp->stream = alloc_percpu(struct zcomp_strm);
-	if (!comp->stream)
-		return -ENOMEM;
+	comp->dstream = alloc_percpu(struct zcomp_strm);
+	if (!comp->stream || !comp->dstream)
+		goto cleanup;
 
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
 		mutex_init(&per_cpu_ptr(comp->stream, cpu)->lock);
+		mutex_init(&per_cpu_ptr(comp->dstream, cpu)->lock);
+	}
 
 	ret = cpuhp_state_add_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
-	if (ret < 0)
-		goto cleanup;
-	return 0;
-
+	if (ret >= 0)
+		return 0;
 cleanup:
+	free_percpu(comp->dstream);
 	free_percpu(comp->stream);
 	return ret;
 }
@@ -238,6 +279,7 @@ cleanup:
 void zcomp_destroy(struct zcomp *comp)
 {
 	cpuhp_state_remove_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
+	free_percpu(comp->dstream);
 	free_percpu(comp->stream);
 	kfree(comp);
 }

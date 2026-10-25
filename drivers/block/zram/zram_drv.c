@@ -1650,7 +1650,6 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 	struct scatterlist sg[2];
 	unsigned long handle;
 	unsigned int size;
-	void *dst;
 	int ret;
 
 	zram_slot_lock(zram, index);
@@ -1686,12 +1685,7 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 		copy_highpage(page, sg_page(sg));
 		ret = 0;
 	} else {
-		struct zcomp_strm *zstrm = zcomp_stream_get(zram->comp);
-
-		dst = kmap_local_page(page);
-		ret = zcomp_decompress(zstrm, sg, size, dst);
-		kunmap_local(dst);
-		zcomp_stream_put(zstrm);
+		ret = zcomp_decompress(zram->comp, sg, size, page);
 	}
 	zs_obj_read_sg_end(zram->mem_pool, handle);
 	zram_slot_unlock(zram, index);
