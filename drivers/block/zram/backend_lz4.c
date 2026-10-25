@@ -85,11 +85,25 @@ const struct zcomp_ops backend_lz4 = {
 #ifdef CONFIG_ZRAM_BACKEND_LZ4HC
 static int lz4hc_setup(struct zcomp_params *params)
 {
+	LZ4_streamHC_t *stream;
+
 	if (params->level < 0 || params->level > LZ4HC_MAX_CLEVEL ||
 	    params->dict_sz > SZ_64K || (params->dict_sz && params->dict_sz < 4))
 		return -EINVAL;
 	if (!params->level)
 		params->level = LZ4HC_DEFAULT_CLEVEL;
+	if (!params->dict_sz)
+		return 0;
+
+	stream = vzalloc(sizeof(*stream));
+	if (!stream)
+		return -ENOMEM;
+	LZ4_resetStreamHC(stream, params->level);
+	if (LZ4_loadDictHC(stream, params->dict, params->dict_sz) != params->dict_sz) {
+		vfree(stream);
+		return -EINVAL;
+	}
+	params->drv_data = stream;
 	return 0;
 }
 
@@ -106,10 +120,7 @@ static int lz4hc_compress(const struct zcomp_params *params, struct zcomp_ctx *c
 	int size;
 
 	if (params->dict_sz) {
-		LZ4_resetStreamHC(stream, params->level);
-		size = LZ4_loadDictHC(stream, params->dict, params->dict_sz);
-		if (size != params->dict_sz)
-			return -EINVAL;
+		memcpy(stream, params->drv_data, sizeof(*stream));
 		size = LZ4_compress_HC_continue(stream, src, dst, PAGE_SIZE, *len);
 	} else {
 		size = LZ4_compress_HC(src, dst, PAGE_SIZE, *len, params->level, stream);
@@ -122,6 +133,7 @@ static int lz4hc_compress(const struct zcomp_params *params, struct zcomp_ctx *c
 
 const struct zcomp_ops backend_lz4hc = {
 	.setup = lz4hc_setup,
+	.release = lz4_release,
 	.create = lz4hc_create,
 	.destroy = lz4_destroy,
 	.compress = lz4hc_compress,
