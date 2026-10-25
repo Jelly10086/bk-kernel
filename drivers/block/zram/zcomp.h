@@ -52,6 +52,7 @@ struct zcomp_strm {
 
 struct zcomp {
 	struct zcomp_strm __percpu *stream;
+	struct zcomp_strm *recomp;
 	struct zcomp_strm __percpu *dstream;
 	wait_queue_head_t dstream_wait;
 	const struct zcomp_ops *ops;
@@ -66,7 +67,7 @@ bool zcomp_available_algorithm(const char *comp);
 
 int zcomp_configure(struct zcomp_params *params, int level, void *dict, size_t size);
 void zcomp_reset_params(struct zcomp_params *params);
-struct zcomp *zcomp_create(struct zcomp_params *params);
+struct zcomp *zcomp_create(struct zcomp_params *params, bool secondary);
 void zcomp_destroy(struct zcomp *comp);
 
 struct zcomp_strm *zcomp_stream_get(struct zcomp *comp);
