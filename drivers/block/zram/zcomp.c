@@ -204,9 +204,24 @@ static int decode_page(struct zcomp *comp, struct zcomp_ctx *ctx, void *buffer,
 int zcomp_decompress(struct zcomp *comp, struct scatterlist *sg,
 		     unsigned int len, struct page *page)
 {
-	struct zcomp_strm *strm = get_stream(comp->dstream);
+	struct zcomp_strm *strm;
 	int ret;
 
+	/* Stateless decoders only reference immutable parameters. */
+	if (!comp->ops->create_decode) {
+		void *buf;
+
+		if (sg_is_last(sg))
+			return decode_page(comp, NULL, NULL, sg, len, page);
+		buf = kmalloc(len, GFP_NOWAIT | __GFP_NOWARN);
+		if (buf) {
+			ret = decode_page(comp, NULL, buf, sg, len, page);
+			kfree(buf);
+			return ret;
+		}
+	}
+
+	strm = get_stream(comp->dstream);
 	ret = decode_page(comp, &strm->ctx, strm->buffer, sg, len, page);
 	zcomp_stream_put(strm);
 	return ret;
