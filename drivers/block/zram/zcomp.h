@@ -7,6 +7,7 @@
 #define _ZCOMP_H_
 
 #include <linux/mutex.h>
+#include <linux/wait.h>
 #include <linux/crypto.h>
 
 struct scatterlist;
@@ -52,6 +53,7 @@ struct zcomp_strm {
 struct zcomp {
 	struct zcomp_strm __percpu *stream;
 	struct zcomp_strm __percpu *dstream;
+	wait_queue_head_t dstream_wait;
 	const struct zcomp_ops *ops;
 	const struct zcomp_params *params;
 	struct hlist_node node;

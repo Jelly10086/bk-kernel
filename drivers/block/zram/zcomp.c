@@ -201,6 +201,22 @@ static int decode_page(struct zcomp *comp, struct zcomp_ctx *ctx, void *buffer,
 	return ret;
 }
 
+static struct zcomp_strm *try_get_decoder(struct zcomp *comp)
+{
+	unsigned int cpu, start = raw_smp_processor_id();
+
+	for_each_cpu_wrap(cpu, cpu_online_mask, start) {
+		struct zcomp_strm *strm = per_cpu_ptr(comp->dstream, cpu);
+
+		if (!mutex_trylock(&strm->lock))
+			continue;
+		if (likely(strm->buffer))
+			return strm;
+		mutex_unlock(&strm->lock);
+	}
+	return NULL;
+}
+
 int zcomp_decompress(struct zcomp *comp, struct scatterlist *sg,
 		     unsigned int len, struct page *page)
 {
@@ -221,9 +237,11 @@ int zcomp_decompress(struct zcomp *comp, struct scatterlist *sg,
 		}
 	}
 
-	strm = get_stream(comp->dstream);
+	wait_event(comp->dstream_wait, (strm = try_get_decoder(comp)));
 	ret = decode_page(comp, &strm->ctx, strm->buffer, sg, len, page);
 	zcomp_stream_put(strm);
+	if (wq_has_sleeper(&comp->dstream_wait))
+		wake_up(&comp->dstream_wait);
 	return ret;
 }
 
@@ -277,6 +295,7 @@ static int zcomp_init(struct zcomp *comp)
 	if (!comp->stream || !comp->dstream)
 		goto cleanup;
 
+	init_waitqueue_head(&comp->dstream_wait);
 	for_each_possible_cpu(cpu) {
 		mutex_init(&per_cpu_ptr(comp->stream, cpu)->lock);
 		mutex_init(&per_cpu_ptr(comp->dstream, cpu)->lock);
