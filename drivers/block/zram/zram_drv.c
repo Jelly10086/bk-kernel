@@ -2119,6 +2119,11 @@ static void zram_reset_device(struct zram *zram)
 	zcomp_destroy(comp);
 	zram->comp = NULL;
 reset_params:
+#ifdef CONFIG_ZRAM_WRITEBACK
+	zram->wb_limit_enable = false;
+	zram->bd_wb_limit = 0;
+	zram->nr_pages = 0;
+#endif
 	zcomp_reset_params(&zram->params);
 	strscpy(zram->params.name, default_compressor, sizeof(zram->params.name));
 	reset_bdev(zram);
@@ -2547,6 +2552,7 @@ static int __init zram_init(void)
 	zram_major = register_blkdev(0, "zram");
 	if (zram_major <= 0) {
 		pr_err("Unable to get major number\n");
+		zram_debugfs_destroy();
 		class_unregister(&zram_control_class);
 		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
 		return -EBUSY;
