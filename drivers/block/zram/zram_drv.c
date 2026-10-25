@@ -61,7 +61,7 @@ static const struct block_device_operations zram_wb_devops;
 
 static void zram_free_page(struct zram *zram, size_t index);
 static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
-				u32 index, int offset, struct bio *bio);
+				u32 index, int offset, struct bio *bio, bool access);
 
 
 /* swap_slot_free_notify can run under the swap lock. */
@@ -1109,7 +1109,7 @@ static ssize_t writeback_store(struct device *dev,
 			}
 			refcount_set(&entry->refs, 1);
 		}
-		err = zram_bvec_read(zram, &bvec, index, 0, NULL);
+		err = zram_bvec_read(zram, &bvec, index, 0, NULL, false);
 		if (err) {
 			ret = err;
 			zram_slot_lock(zram, index);
@@ -1645,7 +1645,7 @@ out:
 }
 
 static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
-				struct bio *bio, bool partial_io)
+				struct bio *bio, bool partial_io, bool access)
 {
 	struct scatterlist sg[2];
 	unsigned long handle;
@@ -1654,6 +1654,8 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 	int ret;
 
 	zram_slot_lock(zram, index);
+	if (access)
+		zram_accessed(zram, index);
 #ifdef CONFIG_ZRAM_WRITEBACK
 	if (zram_test_flag(zram, index, ZRAM_WB)) {
 		struct zram_backing *entry = zram->table[index].backing;
@@ -1694,15 +1696,11 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 	zs_obj_read_sg_end(zram->mem_pool, handle);
 	zram_slot_unlock(zram, index);
 
-	/* Should NEVER happen. Return bio error if it does. */
-	if (WARN_ON(ret))
-		pr_err("Decompression failed! err=%d, page=%u\n", ret, index);
-
 	return ret;
 }
 
 static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
-				u32 index, int offset, struct bio *bio)
+				u32 index, int offset, struct bio *bio, bool access)
 {
 	int ret;
 	struct page *page;
@@ -1715,7 +1713,7 @@ static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
 			return -ENOMEM;
 	}
 
-	ret = __zram_bvec_read(zram, page, index, bio, is_partial_io(bvec));
+	ret = __zram_bvec_read(zram, page, index, bio, is_partial_io(bvec), access);
 	if (unlikely(ret))
 		goto out;
 
@@ -1853,7 +1851,7 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 		if (!page)
 			return -ENOMEM;
 
-		ret = __zram_bvec_read(zram, page, index, bio, true);
+		ret = __zram_bvec_read(zram, page, index, bio, true, true);
 		if (ret)
 			goto out;
 
@@ -1925,17 +1923,11 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 
 	if (!op_is_write(op)) {
 		atomic64_inc(&zram->stats.num_reads);
-		ret = zram_bvec_read(zram, bvec, index, offset, bio);
+		ret = zram_bvec_read(zram, bvec, index, offset, bio, true);
 		flush_dcache_page(bvec->bv_page);
 	} else {
 		atomic64_inc(&zram->stats.num_writes);
 		ret = zram_bvec_write(zram, bvec, index, offset, bio);
-	}
-
-	if (!op_is_write(op) && ret >= 0) {
-		zram_slot_lock(zram, index);
-		zram_accessed(zram, index);
-		zram_slot_unlock(zram, index);
 	}
 
 	if (unlikely(ret < 0)) {
