@@ -618,6 +618,10 @@ static void lru_lazyfree_fn(struct page *page, struct lruvec *lruvec)
 	    !PageSwapCache(page) && !PageUnevictable(page)) {
 		int nr_pages = thp_nr_pages(page);
 
+#ifdef CONFIG_LRU_GEN
+		if (page_lru_gen(page) >= 0)
+			set_mask_bits(&page->flags, LRU_REFS_MASK | BIT(PG_workingset), 0);
+#endif
 		del_page_from_lru_list(page, lruvec);
 		ClearPageActive(page);
 		ClearPageReferenced(page);
