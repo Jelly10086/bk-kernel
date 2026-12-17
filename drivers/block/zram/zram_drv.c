@@ -61,6 +61,7 @@ static const struct block_device_operations zram_devops;
 static const struct block_device_operations zram_wb_devops;
 
 static void zram_free_page(struct zram *zram, size_t index);
+static void zram_release_object(struct zram *zram, size_t index);
 static int read_from_zspool(struct zram *zram, u32 index, struct page *page);
 
 /* swap_slot_free_notify can run under the swap lock. */
@@ -1285,10 +1286,9 @@ static int finish_writeback(struct zram *zram, struct zram_wb_req *req)
 
 	zram_slot_lock(zram, index);
 	if (!ret && zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
-		zram_free_page(zram, index);
+		zram_release_object(zram, index);
 		zram_set_flag(zram, index, ZRAM_WB);
 		zram->table[index].backing = req->entry;
-		atomic64_inc(&zram->stats.pages_stored);
 	} else {
 		zram_put_backing(zram, req->entry);
 	}
@@ -1943,9 +1943,10 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 	size_t num_pages = disksize >> PAGE_SHIFT;
 	size_t index;
 
-	/* Free all pages that are still in this zram device */
-	for (index = 0; index < num_pages; index++)
+	for (index = 0; index < num_pages; index++) {
+		cond_resched();
 		zram_free_page(zram, index);
+	}
 
 	zs_destroy_pool(zram->mem_pool);
 	vfree(zram->table);
@@ -1971,14 +1972,11 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 	return true;
 }
 
-/* The slot is locked unless the device is being reset. */
-static void zram_free_page(struct zram *zram, size_t index)
+/* Recompression and writeback change storage, not the logical page. */
+static void zram_release_object(struct zram *zram, size_t index)
 {
 	unsigned long handle;
 
-#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
-	zram->table[index].ac_time = 0;
-#endif
 	zram_clear_idle(zram, index);
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	zram->table[index].flags &= ~(ZRAM_PRIO_MASK | ZRAM_TRIED_MASK);
@@ -2020,11 +2018,21 @@ static void zram_free_page(struct zram *zram, size_t index)
 	atomic64_sub(zram_get_obj_size(zram, index),
 			&zram->stats.compr_data_size);
 out:
-	atomic64_dec(&zram->stats.pages_stored);
 	zram_set_handle(zram, index, 0);
 	zram_set_obj_size(zram, index, 0);
-	WARN_ON_ONCE(zram->table[index].flags &
-		~BIT(ZRAM_LOCK));
+}
+
+/* The slot is locked unless the device is being reset. */
+static void zram_free_page(struct zram *zram, size_t index)
+{
+#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
+	zram->table[index].ac_time = 0;
+#endif
+	if (zram_allocated(zram, index)) {
+		zram_release_object(zram, index);
+		atomic64_dec(&zram->stats.pages_stored);
+	}
+	WARN_ON_ONCE(zram->table[index].flags & ~BIT(ZRAM_LOCK));
 }
 
 /* The slot must remain locked until the object is unmapped. */
@@ -2269,9 +2277,8 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 		goto out;
 	}
 	zs_obj_write(pool, handle, strm->buffer, size);
-	zram_free_page(zram, index);
+	zram_release_object(zram, index);
 	store_object(zram, index, handle, size, priority);
-	atomic64_inc(&zram->stats.pages_stored);
 out:
 	zcomp_stream_put(strm);
 	return ret;
