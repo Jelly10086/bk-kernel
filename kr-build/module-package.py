@@ -66,6 +66,9 @@ def package(out: Path, dist: Path, module: Path, clang: Path) -> Path:
         prop = installer / 'module.prop'
         prop.write_text(prop.read_text().replace('@REVISION@', revision).replace('@VERSION_CODE@', str(code)))
         shutil.copy2(module, installer / 'bkk_perf.ko')
+        helper = installer / 'bin/wait-screen'
+        shutil.copy2(module.with_name('wait-screen'), helper)
+        helper.chmod(0o755)
         build_info = (out / 'build-info.txt').read_text()
         build_info += f'MODULE_VERSION={revision}\nMODULE_SHA256={digest(module)}\nMODULE_SRCVERSION={srcversion}\n'
         (installer / 'build-info.txt').write_text(build_info)

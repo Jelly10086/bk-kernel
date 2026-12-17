@@ -15,6 +15,7 @@ class InstallTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.module = self.root / 'module'
         shutil.copytree(BUILD / 'modules/bkk-control', self.module)
+        (self.module / 'bin/wait-screen').touch()
         self.state = self.root / 'state'
         source = (self.module / 'customize.sh').read_text()
         source = source.replace('/data/adb/bkk-control', str(self.state))

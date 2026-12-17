@@ -29,6 +29,7 @@ class ModulePackageTests(unittest.TestCase):
             header[:6] = b'\x7fELF\x02\x01'
             header[18:20] = (183).to_bytes(2, 'little')
             lkm.write_bytes(header)
+            (root / 'wait-screen').write_bytes(header)
             metadata = {'MODULE_VERSION': 'P2', 'KERNEL_RELEASE': 'test-release', 'PACKAGE_DATE': '261018'}
 
             def modinfo(args, **kwargs):
@@ -51,6 +52,7 @@ class ModulePackageTests(unittest.TestCase):
                              'webroot/composeResources/org.bkkernel.control.generated.resources/drawable/stop_fill.svg']:
                     self.assertEqual(archive.read(name), (BUILD / 'modules/bkk-control' / name).read_bytes())
                 self.assertTrue((archive.getinfo('performance.sh').external_attr >> 16) & stat.S_IXUSR)
+                self.assertTrue((archive.getinfo('bin/wait-screen').external_attr >> 16) & stat.S_IXUSR)
                 self.assertIn('author=RinnRei', archive.read('module.prop').decode())
                 self.assertEqual(archive.testzip(), None)
                 self.assertFalse(any(name.startswith(('Image', 'META-INF/', 'system/')) for name in archive.namelist()))

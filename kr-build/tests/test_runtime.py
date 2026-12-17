@@ -188,6 +188,43 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(self.calls.read_text(), expected)
             self.assertEqual((self.state / 'control.conf').read_text(), f'mode={selected}\n')
 
+    def test_screen_off_withdraws_before_scanning_sensors(self):
+        self.prepare_matching_control()
+        (self.root / 'brightness').write_text('0\n')
+        script = self.module / 'bkctl'
+        script.write_text(script.read_text().replace('find_sensors() {\n',
+            'find_sensors() {\n    exit 97\n'))
+        result = self.run_ctl('set', 'mode', 'manual')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text(), 'screen_off\n')
+
+    def test_resume_refreshes_temperatures_before_renewing(self):
+        self.prepare_matching_control()
+        self.state.mkdir()
+        (self.state / 'control.conf').write_text('mode=auto\n')
+        (self.root / 'brightness').write_text('0\n')
+        (self.module / 'bin').mkdir()
+        helper = self.module / 'bin/wait-screen'
+        helper.write_text(f'#!/bin/sh\ncat "{self.root}/sysfs/request" >> "{self.calls}"\n'
+                          f'echo 1 > "{self.root}/brightness"\n'
+                          f'echo 88500 > "{self.root}/thermal/thermal_zone0/temp"\n')
+        helper.chmod(0o755)
+        sleeper = self.mock / 'sleep'
+        sleeper.write_text(f'#!/bin/sh\ncat "{self.root}/sysfs/request" >> "{self.calls}"\n'
+                           f'touch "{self.module}/disable"\n')
+        sleeper.chmod(0o755)
+        result = self.run_ctl('daemon')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text(), 'screen_off\nauto 40000 88500 1\n')
+        self.assertEqual((self.root / 'sysfs/request').read_text(), 'off\n')
+
+    def test_unknown_screen_withdraws_request(self):
+        self.prepare_matching_control()
+        (self.root / 'brightness').unlink()
+        result = self.run_ctl('set', 'mode', 'auto')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / 'sysfs/request').read_text(), 'off\n')
+
     def test_missing_sensor_cancels_mode_change_and_withdraws_old_request(self):
         self.prepare_matching_control()
         (self.root / 'thermal/thermal_zone0/temp').unlink()

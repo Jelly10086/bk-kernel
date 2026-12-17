@@ -40,5 +40,9 @@ make -C "$KERNEL_DIR" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
     HOSTCC=gcc HOSTCXX=g++ KCFLAGS=-D__ANDROID_COMMON_KERNEL__ \
     KERNELRELEASE="${identity[0]}" BKK_VERSION="${identity[1]}" \
     M="$module_build" -j"${JOBS:-2}" modules
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Os -s \
+    -fno-stack-protector -fno-builtin -I"$KERNEL_DIR/tools/include/nolibc" \
+    -isystem "$OUT_DIR/usr/include" "$KR_BUILD_DIR/modules/wait-screen.c" \
+    -o "$module_build/wait-screen"
 python3 "$KR_BUILD_DIR/module-package.py" --out-dir "$OUT_DIR" \
     --dist-dir "$DIST_DIR" --module "$module_build/bkk_perf.ko" --clang-dir "$CLANG_DIR"

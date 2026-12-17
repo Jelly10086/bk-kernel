@@ -80,12 +80,43 @@ max_temperature() {
     [ "$MAX_TEMP" -ge 0 ] || return 1
     printf '%s\n' "$MAX_TEMP"
 }
+read_screen() {
+    IFS= read -r BRIGHTNESS 2>/dev/null < /sys/class/backlight/panel0-backlight/brightness || BRIGHTNESS=
+    case "$BRIGHTNESS" in ''|*[!0-9]*) SCREEN=unknown ;; 0) SCREEN=0 ;; *) SCREEN=1 ;; esac
+}
+pause_request() {
+    BATTERY= SOC=
+    if [ "$SCREEN" = 0 ]; then
+        if printf 'screen_off\n' > "$REQUEST"; then
+            CURRENT_STATE=screen_off
+            return 0
+        fi
+        CURRENT_STATE=request_failed
+    else
+        CURRENT_STATE=sensor_error
+    fi
+    off || true
+    return 1
+}
 refresh_request() {
+    BATTERY= SOC=
+    read_screen
+    if [ "$SCREEN" != 1 ]; then
+        pause_request
+        return $?
+    fi
+    if [ -z "${CPU_ZONES:-}" ] || [ -z "${BATTERY_ZONES:-}" ]; then
+        find_sensors || true
+    fi
     BATTERY=$(max_temperature $BATTERY_ZONES) || BATTERY=
     SOC=$(max_temperature $CPU_ZONES) || SOC=
-    BRIGHTNESS=$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null) || BRIGHTNESS=
-    case "$BRIGHTNESS" in ''|*[!0-9]*) SCREEN=unknown ;; 0) SCREEN=0 ;; *) SCREEN=1 ;; esac
-    if [ -z "$BATTERY" ] || [ -z "$SOC" ] || [ "$SCREEN" = unknown ]; then
+    read_screen
+    if [ "$SCREEN" != 1 ]; then
+        pause_request
+        return $?
+    fi
+    if [ -z "$BATTERY" ] || [ -z "$SOC" ]; then
+        CPU_ZONES= BATTERY_ZONES=
         off || true
         CURRENT_STATE=sensor_error
         return 1
@@ -136,7 +167,6 @@ daemon() {
     }
     trap finish EXIT
     trap 'exit 0' INT TERM
-    find_sensors || die '温度传感器不完整'
     LAST_STATE=
     while :; do
         "$BB" flock 9
@@ -153,7 +183,11 @@ daemon() {
             LAST_STATE=$CURRENT_STATE
         fi
         "$BB" flock -u 9
-        sleep 3
+        if [ "$CURRENT_STATE" = screen_off ]; then
+            "$MODDIR/bin/wait-screen" 8>&- 9>&- 2>/dev/null || sleep 12
+        else
+            sleep 3
+        fi
     done
 }
 
@@ -353,7 +387,7 @@ case "${1:-status}" in
         else
             ensure_lkm
             MODE=$3
-            if ! find_sensors || ! refresh_request; then
+            if ! refresh_request; then
                 set_mode disabled
                 off || true
                 die '传感器读取或提升请求失败，已关闭性能模式'

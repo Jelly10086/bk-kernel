@@ -225,6 +225,10 @@ static ssize_t request_store(struct kobject *kobj, struct kobj_attribute *attr,
 		bkk_stop("disabled");
 		goto out;
 	}
+	if (sysfs_streq(buf, "screen_off")) {
+		bkk_stop("screen_off");
+		goto out;
+	}
 	if (sscanf(buf, "%7s %d %d %u %c", command, &battery, &soc,
 		   &screen, &extra) != 4 ||
 	    (strcmp(command, "auto") && strcmp(command, "manual")) ||
