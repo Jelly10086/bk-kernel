@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 VERSION = 5
 PATCHLEVEL = 15
-SUBLEVEL = 220
+SUBLEVEL = 223
 EXTRAVERSION =
 NAME = Trick or Treat
 
@@ -1420,6 +1420,7 @@ headers_check:
 
 ifdef CONFIG_HEADERS_INSTALL
 prepare: headers
+scripts: scripts_unifdef
 endif
 
 PHONY += scripts_unifdef
