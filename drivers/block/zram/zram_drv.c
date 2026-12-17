@@ -2994,7 +2994,13 @@ static int zram_add(void)
 
 	blk_queue_flag_set(QUEUE_FLAG_STABLE_WRITES, zram->disk->queue);
 	strscpy(zram->params[0].name, default_compressor, sizeof(zram->params[0].name));
-	device_add_disk(NULL, zram->disk, zram_disk_attr_groups);
+	ret = device_add_disk(NULL, zram->disk, zram_disk_attr_groups);
+	if (ret) {
+		blk_cleanup_disk(zram->disk);
+		if (ret > 0)
+			ret = -EIO;
+		goto out_free_idr;
+	}
 
 	zram_debugfs_register(zram);
 	pr_info("Added device: %s\n", zram->disk->disk_name);
@@ -3021,14 +3027,11 @@ static int zram_remove(struct zram *zram)
 	mutex_unlock(&bdev->bd_disk->open_mutex);
 
 	zram_debugfs_unregister(zram);
-
-	/* Make sure all the pending I/O are finished */
-	fsync_bdev(bdev);
+	/* Drain I/O and sysfs writers before releasing the last configuration. */
+	del_gendisk(zram->disk);
 	zram_reset_device(zram);
 
 	pr_info("Removed device: %s\n", zram->disk->disk_name);
-
-	del_gendisk(zram->disk);
 	blk_cleanup_disk(zram->disk);
 	kfree(zram);
 	return 0;
