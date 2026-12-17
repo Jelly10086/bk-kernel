@@ -216,6 +216,15 @@ static inline void update_used_max(struct zram *zram,
 	} while (old_max != cur_max);
 }
 
+static bool zram_over_limit(struct zram *zram)
+{
+	unsigned long pages = zs_get_total_pages(zram->mem_pool);
+	unsigned long limit = READ_ONCE(zram->limit_pages);
+
+	update_used_max(zram, pages);
+	return limit && pages > limit;
+}
+
 static inline void zram_fill_page(void *ptr, unsigned long len,
 					unsigned long value)
 {
@@ -274,11 +283,11 @@ static ssize_t mem_limit_store(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 
 	limit = memparse(buf, &tmp);
-	if (buf == tmp) /* no chars parsed, invalid input */
+	if (buf == tmp || limit > U64_MAX - (PAGE_SIZE - 1))
 		return -EINVAL;
 
 	down_write(&zram->init_lock);
-	zram->limit_pages = PAGE_ALIGN(limit) >> PAGE_SHIFT;
+	WRITE_ONCE(zram->limit_pages, PAGE_ALIGN(limit) >> PAGE_SHIFT);
 	up_write(&zram->init_lock);
 
 	return len;
@@ -2162,7 +2171,6 @@ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 				u32 index, struct bio *bio)
 {
 	int ret = 0;
-	unsigned long alloced_pages;
 	unsigned long handle = 0;
 	unsigned int comp_len = 0;
 	void *src, *mem;
@@ -2202,10 +2210,7 @@ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 		return -ENOMEM;
 	}
 
-	alloced_pages = zs_get_total_pages(zram->mem_pool);
-	update_used_max(zram, alloced_pages);
-
-	if (zram->limit_pages && alloced_pages > zram->limit_pages) {
+	if (zram_over_limit(zram)) {
 		zcomp_stream_put(zstrm);
 		zs_free(zram->mem_pool, handle);
 		return -ENOMEM;
@@ -2252,7 +2257,7 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 	struct zs_pool *pool = zram->mem_pool;
 	unsigned int old_size = zram_get_obj_size(zram, index), size;
 	struct zcomp_strm *strm;
-	unsigned long handle, pages;
+	unsigned long handle;
 	void *src;
 	int ret;
 
@@ -2280,9 +2285,7 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 		ret = -ENOMEM;
 		goto out;
 	}
-	pages = zs_get_total_pages(pool);
-	update_used_max(zram, pages);
-	if (zram->limit_pages && pages > zram->limit_pages) {
+	if (zram_over_limit(zram)) {
 		zs_free(pool, handle);
 		ret = -ENOMEM;
 		goto out;
