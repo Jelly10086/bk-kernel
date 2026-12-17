@@ -1273,6 +1273,14 @@ static void zram_writeback_end_io(struct bio *bio)
 	complete(&req->done);
 }
 
+static void refund_writeback(struct zram *zram)
+{
+	spin_lock(&zram->wb_limit_lock);
+	if (zram->wb_limit_enable)
+		zram->bd_wb_limit += ZRAM_WB_UNITS;
+	spin_unlock(&zram->wb_limit_lock);
+}
+
 static int finish_writeback(struct zram *zram, struct zram_wb_req *req)
 {
 	int ret;
@@ -1281,14 +1289,10 @@ static int finish_writeback(struct zram *zram, struct zram_wb_req *req)
 	wait_for_completion_io(&req->done);
 	ret = blk_status_to_errno(req->bio->bi_status);
 	bio_put(req->bio);
-	if (ret) {
-		spin_lock(&zram->wb_limit_lock);
-		if (zram->wb_limit_enable)
-			zram->bd_wb_limit += ZRAM_WB_UNITS;
-		spin_unlock(&zram->wb_limit_lock);
-	} else {
+	if (ret)
+		refund_writeback(zram);
+	else
 		atomic64_inc(&zram->stats.bd_writes);
-	}
 
 	zram_slot_lock(zram, index);
 	if (!ret && zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
@@ -1354,11 +1358,23 @@ static int submit_writeback(struct zram *zram, struct zram_wb_req *req, u32 inde
 	entry = kmalloc(sizeof(*entry), GFP_NOIO);
 	if (!entry)
 		goto put_bio;
+
+	/* Limit setters take init_lock for write until the batch has drained. */
+	spin_lock(&zram->wb_limit_lock);
+	if (zram->wb_limit_enable) {
+		if (zram->bd_wb_limit < ZRAM_WB_UNITS) {
+			spin_unlock(&zram->wb_limit_lock);
+			ret = -EIO;
+			goto free_entry;
+		}
+		zram->bd_wb_limit -= ZRAM_WB_UNITS;
+	}
+	spin_unlock(&zram->wb_limit_lock);
 	entry->block = alloc_block_bdev(zram);
 	if (!entry->block) {
-		kfree(entry);
+		refund_writeback(zram);
 		ret = -ENOSPC;
-		goto put_bio;
+		goto free_entry;
 	}
 	/* Own the decode metadata even if the slot is overwritten during I/O. */
 	entry->size = size;
@@ -1371,19 +1387,12 @@ static int submit_writeback(struct zram *zram, struct zram_wb_req *req, u32 inde
 	bio->bi_end_io = zram_writeback_end_io;
 	bio->bi_private = req;
 	ret = -EIO;
-	if (bio_add_page(bio, req->page, PAGE_SIZE, 0) != PAGE_SIZE)
-		goto put_entry;
-
-	/* Limit setters take init_lock for write until the batch has drained. */
-	spin_lock(&zram->wb_limit_lock);
-	if (zram->wb_limit_enable) {
-		if (zram->bd_wb_limit < ZRAM_WB_UNITS) {
-			spin_unlock(&zram->wb_limit_lock);
-			goto put_entry;
-		}
-		zram->bd_wb_limit -= ZRAM_WB_UNITS;
+	if (bio_add_page(bio, req->page, PAGE_SIZE, 0) != PAGE_SIZE) {
+		refund_writeback(zram);
+		free_block_bdev(zram, entry->block);
+		goto free_entry;
 	}
-	spin_unlock(&zram->wb_limit_lock);
+
 	req->entry = entry;
 	req->index = index;
 	req->bio = bio;
@@ -1391,8 +1400,8 @@ static int submit_writeback(struct zram *zram, struct zram_wb_req *req, u32 inde
 	submit_bio(bio);
 	return 1;
 
-put_entry:
-	zram_put_backing(zram, entry);
+free_entry:
+	kfree(entry);
 put_bio:
 	bio_put(bio);
 cancel:
