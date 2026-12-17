@@ -19,6 +19,7 @@
 #include <linux/kernel.h>
 #include <linux/bio.h>
 #include <linux/bitops.h>
+#include <linux/bitfield.h>
 #include <linux/blkdev.h>
 #include <linux/buffer_head.h>
 #include <linux/device.h>
@@ -291,10 +292,29 @@ static ssize_t mem_used_max_store(struct device *dev,
 	return len;
 }
 
-static ssize_t idle_store(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t len)
+static void zram_clear_idle(struct zram *zram, u32 index)
 {
-	struct zram *zram = dev_to_zram(dev);
+	zram->table[index].flags &= ~(BIT(ZRAM_IDLE) | ZRAM_IDLE_MASK);
+}
+
+static unsigned int zram_idle_count(struct zram *zram, u32 index)
+{
+	return FIELD_GET(ZRAM_IDLE_MASK, zram->table[index].flags);
+}
+
+static bool zram_idle_candidate(struct zram *zram, u32 index)
+{
+	if (zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
+	    zram_test_flag(zram, index, ZRAM_WB))
+		return false;
+	if (IS_ENABLED(CONFIG_ZRAM_SHENG))
+		return zram_test_flag(zram, index, ZRAM_COMPRESS_LOW);
+	return zram_allocated(zram, index);
+}
+
+static ssize_t zram_mark_idle(struct zram *zram, const char *buf, size_t len,
+			      bool idle)
+{
 	unsigned long nr_pages, index;
 
 	if (!sysfs_streq(buf, "all"))
@@ -309,21 +329,97 @@ static ssize_t idle_store(struct device *dev,
 	nr_pages = zram->disksize >> PAGE_SHIFT;
 	for (index = 0; index < nr_pages; index++) {
 		cond_resched();
-		/*
-		 * Do not mark ZRAM_UNDER_WB slot as ZRAM_IDLE to close race.
-		 * See the comment in writeback_store.
-		 */
 		zram_slot_lock(zram, index);
-		if (zram_allocated(zram, index) &&
-				!zram_test_flag(zram, index, ZRAM_UNDER_WB))
+		if (!idle) {
+			zram_clear_idle(zram, index);
+		} else if (zram_idle_candidate(zram, index)) {
+			if (zram_idle_count(zram, index) < ZRAM_IDLE_MAX)
+				zram->table[index].flags += FIELD_PREP(ZRAM_IDLE_MASK, 1);
 			zram_set_flag(zram, index, ZRAM_IDLE);
+		}
 		zram_slot_unlock(zram, index);
 	}
-
 	up_read(&zram->init_lock);
-
 	return len;
 }
+
+static ssize_t idle_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t len)
+{
+	return zram_mark_idle(dev_to_zram(dev), buf, len, true);
+}
+
+#ifdef CONFIG_ZRAM_SHENG
+static ssize_t new_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t len)
+{
+	return zram_mark_idle(dev_to_zram(dev), buf, len, false);
+}
+
+static ssize_t zram_idle_stats(struct zram *zram, char *buf, bool idle)
+{
+	unsigned long counts[ZRAM_IDLE_MAX + 1] = {};
+	unsigned long index, nr_pages;
+	ssize_t len = 0;
+	int i;
+
+	down_read(&zram->init_lock);
+	if (!init_done(zram)) {
+		up_read(&zram->init_lock);
+		return -EINVAL;
+	}
+	nr_pages = zram->disksize >> PAGE_SHIFT;
+	for (index = 0; index < nr_pages; index++) {
+		cond_resched();
+		zram_slot_lock(zram, index);
+		if (zram_idle_candidate(zram, index))
+			counts[zram_idle_count(zram, index)]++;
+		zram_slot_unlock(zram, index);
+	}
+	up_read(&zram->init_lock);
+	if (!idle)
+		return sysfs_emit(buf, "%lu\n", counts[0]);
+	for (i = 1; i <= ZRAM_IDLE_MAX; i++)
+		len += sysfs_emit_at(buf, len, "%lu%c", counts[i],
+				     i == ZRAM_IDLE_MAX ? '\n' : ' ');
+	return len;
+}
+
+static ssize_t idle_stat_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	return zram_idle_stats(dev_to_zram(dev), buf, true);
+}
+
+static ssize_t new_stat_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	return zram_idle_stats(dev_to_zram(dev), buf, false);
+}
+
+static ssize_t low_compress_ratio_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dev_to_zram(dev)->low_compress_ratio));
+}
+
+static ssize_t low_compress_ratio_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t len)
+{
+	unsigned int ratio;
+
+	if (kstrtouint(buf, 10, &ratio) || ratio > 100)
+		return -EINVAL;
+	WRITE_ONCE(dev_to_zram(dev)->low_compress_ratio, ratio);
+	return len;
+}
+
+static DEVICE_ATTR_WO(new);
+static DEVICE_ATTR_RO(new_stat);
+static DEVICE_ATTR_RO(idle_stat);
+static DEVICE_ATTR_RW(low_compress_ratio);
+#endif
 
 #ifdef CONFIG_ZRAM_WRITEBACK
 static ssize_t writeback_limit_enable_store(struct device *dev,
@@ -727,7 +823,7 @@ static ssize_t writeback_store(struct device *dev,
 		if (zram_bvec_read(zram, &bvec, index, 0, NULL)) {
 			zram_slot_lock(zram, index);
 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_flag(zram, index, ZRAM_IDLE);
+			zram_clear_idle(zram, index);
 			zram_slot_unlock(zram, index);
 			continue;
 		}
@@ -747,7 +843,7 @@ static ssize_t writeback_store(struct device *dev,
 		if (err) {
 			zram_slot_lock(zram, index);
 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_flag(zram, index, ZRAM_IDLE);
+			zram_clear_idle(zram, index);
 			zram_slot_unlock(zram, index);
 			/*
 			 * Return last IO error unless every IO were
@@ -771,7 +867,7 @@ static ssize_t writeback_store(struct device *dev,
 		if (!zram_allocated(zram, index) ||
 			  !zram_test_flag(zram, index, ZRAM_IDLE)) {
 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_flag(zram, index, ZRAM_IDLE);
+			zram_clear_idle(zram, index);
 			goto next;
 		}
 
@@ -884,7 +980,7 @@ static void zram_debugfs_destroy(void)
 
 static void zram_accessed(struct zram *zram, u32 index)
 {
-	zram_clear_flag(zram, index, ZRAM_IDLE);
+	zram_clear_idle(zram, index);
 	zram->table[index].ac_time = ktime_get_boottime();
 }
 
@@ -973,7 +1069,7 @@ static void zram_debugfs_create(void) {};
 static void zram_debugfs_destroy(void) {};
 static void zram_accessed(struct zram *zram, u32 index)
 {
-	zram_clear_flag(zram, index, ZRAM_IDLE);
+	zram_clear_idle(zram, index);
 };
 static void zram_debugfs_register(struct zram *zram) {};
 static void zram_debugfs_unregister(struct zram *zram) {};
@@ -1097,7 +1193,7 @@ static ssize_t mm_stat_show(struct device *dev,
 	max_used = atomic_long_read(&zram->stats.max_used_pages);
 
 	ret = scnprintf(buf, PAGE_SIZE,
-			"%8llu %8llu %8llu %8lu %8ld %8llu %8lu %8llu %8llu\n",
+			"%8llu %8llu %8llu %8lu %8ld %8llu %8lu %8llu %8llu",
 			orig_size << PAGE_SHIFT,
 			(u64)atomic64_read(&zram->stats.compr_data_size),
 			mem_used << PAGE_SHIFT,
@@ -1107,6 +1203,10 @@ static ssize_t mm_stat_show(struct device *dev,
 			atomic_long_read(&pool_stats.pages_compacted),
 			(u64)atomic64_read(&zram->stats.huge_pages),
 			(u64)atomic64_read(&zram->stats.huge_pages_since));
+	if (IS_ENABLED(CONFIG_ZRAM_SHENG))
+		ret += sysfs_emit_at(buf, ret, " %8llu",
+				     (u64)atomic64_read(&zram->stats.lowratio_pages));
+	ret += sysfs_emit_at(buf, ret, "\n");
 	up_read(&zram->init_lock);
 
 	return ret;
@@ -1202,8 +1302,11 @@ static void zram_free_page(struct zram *zram, size_t index)
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	zram->table[index].ac_time = 0;
 #endif
-	if (zram_test_flag(zram, index, ZRAM_IDLE))
-		zram_clear_flag(zram, index, ZRAM_IDLE);
+	zram_clear_idle(zram, index);
+	if (zram_test_flag(zram, index, ZRAM_COMPRESS_LOW)) {
+		zram_clear_flag(zram, index, ZRAM_COMPRESS_LOW);
+		atomic64_dec(&zram->stats.lowratio_pages);
+	}
 
 	if (zram_test_flag(zram, index, ZRAM_HUGE)) {
 		zram_clear_flag(zram, index, ZRAM_HUGE);
@@ -1448,6 +1551,12 @@ out:
 	}  else {
 		zram_set_handle(zram, index, handle);
 		zram_set_obj_size(zram, index, comp_len);
+		if (IS_ENABLED(CONFIG_ZRAM_SHENG) &&
+		    100 * (PAGE_SIZE - comp_len) / PAGE_SIZE <
+		    READ_ONCE(zram->low_compress_ratio)) {
+			zram_set_flag(zram, index, ZRAM_COMPRESS_LOW);
+			atomic64_inc(&zram->stats.lowratio_pages);
+		}
 	}
 	zram_slot_unlock(zram, index);
 
@@ -1880,6 +1989,12 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_mem_limit.attr,
 	&dev_attr_mem_used_max.attr,
 	&dev_attr_idle.attr,
+#ifdef CONFIG_ZRAM_SHENG
+	&dev_attr_new.attr,
+	&dev_attr_new_stat.attr,
+	&dev_attr_idle_stat.attr,
+	&dev_attr_low_compress_ratio.attr,
+#endif
 	&dev_attr_max_comp_streams.attr,
 	&dev_attr_comp_algorithm.attr,
 #ifdef CONFIG_ZRAM_WRITEBACK
@@ -1924,6 +2039,7 @@ static int zram_add(void)
 		goto out_free_dev;
 	device_id = ret;
 
+	zram->low_compress_ratio = 50;
 	init_rwsem(&zram->init_lock);
 #ifdef CONFIG_ZRAM_WRITEBACK
 	spin_lock_init(&zram->wb_limit_lock);
@@ -2107,6 +2223,7 @@ static int __init zram_init(void)
 {
 	int ret;
 
+	BUILD_BUG_ON(__NR_ZRAM_PAGEFLAGS + 4 > BITS_PER_LONG);
 	ret = cpuhp_setup_state_multi(CPUHP_ZCOMP_PREPARE, "block/zram:prepare",
 				      zcomp_cpu_up_prepare, zcomp_cpu_dead);
 	if (ret < 0)

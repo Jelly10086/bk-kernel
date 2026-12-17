@@ -68,6 +68,13 @@ config ZRAM_WRITEBACK
 
 	 See Documentation/admin-guide/blockdev/zram.rst for more information.
 
+config ZRAM_SHENG
+	bool "Xiaomi ExtM compatibility for sheng"
+	depends on ZRAM_WRITEBACK && 64BIT
+	help
+	  Enable ExtM idle generations, page lifetime counters and writeback
+	  controls used by HyperOS.
+
 config ZRAM_MEMORY_TRACKING
 	bool "Track zRam block status"
 	depends on ZRAM && DEBUG_FS

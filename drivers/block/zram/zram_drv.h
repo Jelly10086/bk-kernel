@@ -29,17 +29,8 @@
 	(1 << (ZRAM_LOGICAL_BLOCK_SHIFT - SECTOR_SHIFT))
 
 
-/*
- * The lower ZRAM_FLAG_SHIFT bits of table.flags is for
- * object size (excluding header), the higher bits is for
- * zram_pageflags.
- *
- * zram is mainly used for memory efficiency so we want to keep memory
- * footprint small so we can squeeze size and flags into a field.
- * The lower ZRAM_FLAG_SHIFT bits is for object size (excluding header),
- * the higher bits is for zram_pageflags.
- */
-#define ZRAM_FLAG_SHIFT 24
+/* The size field must represent an uncompressed page. */
+#define ZRAM_FLAG_SHIFT (PAGE_SHIFT + 1)
 
 /* Flags for zram pages (table[page_no].flags) */
 enum zram_pageflags {
@@ -50,9 +41,12 @@ enum zram_pageflags {
 	ZRAM_UNDER_WB,	/* page is under writeback */
 	ZRAM_HUGE,	/* Incompressible page */
 	ZRAM_IDLE,	/* not accessed page since last idle marking */
-
+	ZRAM_COMPRESS_LOW,
 	__NR_ZRAM_PAGEFLAGS,
 };
+
+#define ZRAM_IDLE_MAX 10
+#define ZRAM_IDLE_MASK GENMASK(__NR_ZRAM_PAGEFLAGS + 3, __NR_ZRAM_PAGEFLAGS)
 
 /*-- Data structures */
 
@@ -79,6 +73,7 @@ struct zram_stats {
 	atomic64_t same_pages;		/* no. of same element filled pages */
 	atomic64_t huge_pages;		/* no. of huge pages */
 	atomic64_t huge_pages_since;	/* no. of huge pages since zram set up */
+	atomic64_t lowratio_pages;
 	atomic64_t pages_stored;	/* no. of pages currently stored */
 	atomic_long_t max_used_pages;	/* no. of maximum pages stored */
 	atomic64_t writestall;		/* no. of write slow paths */
@@ -102,6 +97,7 @@ struct zram {
 	 */
 	unsigned long limit_pages;
 
+	unsigned int low_compress_ratio;
 	struct zram_stats stats;
 	/*
 	 * This is the limit on amount of *uncompressed* worth of data
