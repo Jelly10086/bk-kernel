@@ -57,7 +57,7 @@ struct zram_table_entry {
 		unsigned long element;
 	};
 	unsigned long flags;
-#ifdef CONFIG_ZRAM_MEMORY_TRACKING
+#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
 	ktime_t ac_time;
 #endif
 };
@@ -74,6 +74,11 @@ struct zram_stats {
 	atomic64_t huge_pages;		/* no. of huge pages */
 	atomic64_t huge_pages_since;	/* no. of huge pages since zram set up */
 	atomic64_t lowratio_pages;
+#ifdef CONFIG_ZRAM_SHENG
+	atomic64_t avg_size;
+	atomic64_t origin_pages_max;
+	atomic64_t wb_pages_max;
+#endif
 	atomic64_t pages_stored;	/* no. of pages currently stored */
 	atomic_long_t max_used_pages;	/* no. of maximum pages stored */
 	atomic64_t writestall;		/* no. of write slow paths */
@@ -97,6 +102,12 @@ struct zram {
 	 */
 	unsigned long limit_pages;
 
+#ifdef CONFIG_ZRAM_SHENG
+	struct zram_lifetime __rcu *life;
+	spinlock_t sample_lock;
+	u64 first_sample;
+	u64 last_sample;
+#endif
 	unsigned int low_compress_ratio;
 	struct zram_stats stats;
 	/*

@@ -292,6 +292,184 @@ static ssize_t mem_used_max_store(struct device *dev,
 	return len;
 }
 
+#ifdef CONFIG_ZRAM_SHENG
+#define ZRAM_TIME_BUCKETS 64
+
+struct zram_lifetime {
+	struct rcu_head rcu;
+	u32 count;
+	u32 seconds[ZRAM_TIME_BUCKETS];
+	atomic64_t bins[ZRAM_TIME_BUCKETS + 1];
+};
+
+static void zram_update_peak(atomic64_t *peak, s64 value)
+{
+	s64 old = atomic64_read(peak);
+
+	while (old < value && !atomic64_try_cmpxchg_relaxed(peak, &old, value))
+		;
+}
+
+static void zram_update_average(struct zram *zram, u64 pages)
+{
+	u64 now = ktime_to_ms(ktime_get_boottime());
+	u64 delta, length, avg;
+
+	zram_update_peak(&zram->stats.origin_pages_max, pages);
+	if (now <= READ_ONCE(zram->last_sample) + 200 &&
+	    READ_ONCE(zram->last_sample))
+		return;
+
+	spin_lock(&zram->sample_lock);
+	avg = atomic64_read(&zram->stats.avg_size);
+	if (!zram->last_sample) {
+		zram->first_sample = now;
+		avg = pages;
+	} else if (now > zram->last_sample + 200) {
+		delta = now - zram->last_sample;
+		length = now - zram->first_sample;
+		if (pages > avg)
+			avg += mul_u64_u64_div_u64(pages - avg, delta, length);
+		else
+			avg -= mul_u64_u64_div_u64(avg - pages, delta, length);
+	} else {
+		goto out;
+	}
+	atomic64_set(&zram->stats.avg_size, avg);
+	WRITE_ONCE(zram->last_sample, now);
+out:
+	spin_unlock(&zram->sample_lock);
+}
+
+static void zram_record_life(struct zram *zram, ktime_t before, ktime_t now)
+{
+	struct zram_lifetime *life;
+	u64 seconds;
+	int i;
+
+	if (!before)
+		return;
+
+	seconds = div_u64(now - before, NSEC_PER_SEC);
+	rcu_read_lock();
+	life = rcu_dereference(zram->life);
+	if (life) {
+		for (i = 0; i < life->count && seconds > life->seconds[i]; i++)
+			;
+		atomic64_inc(&life->bins[i]);
+	}
+	rcu_read_unlock();
+}
+
+static ssize_t lifetime_show(struct zram *zram, char *buf, bool counts)
+{
+	struct zram_lifetime *life;
+	ssize_t len = 0;
+	unsigned int i;
+
+	down_read(&zram->init_lock);
+	life = rcu_dereference_protected(zram->life, lockdep_is_held(&zram->init_lock));
+	if (!life) {
+		len = -EINVAL;
+		goto out;
+	}
+	for (i = 0; i < life->count; i++)
+		len += sysfs_emit_at(buf, len, "%u\t", life->seconds[i]);
+	len += sysfs_emit_at(buf, len, ">%u\n", life->seconds[i - 1]);
+	if (counts) {
+		for (i = 0; i <= life->count; i++)
+			len += sysfs_emit_at(buf, len, "%lld%c",
+					     atomic64_read(&life->bins[i]),
+					     i == life->count ? '\n' : '\t');
+	}
+out:
+	up_read(&zram->init_lock);
+	return len;
+}
+
+static ssize_t pages_life_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	return lifetime_show(dev_to_zram(dev), buf, true);
+}
+
+static ssize_t time_list_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	return lifetime_show(dev_to_zram(dev), buf, false);
+}
+
+static ssize_t time_list_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct zram_lifetime *life;
+	char *args, *input, *field;
+	unsigned int i;
+	ssize_t ret = -EINVAL;
+
+	input = kstrndup(buf, len, GFP_KERNEL);
+	if (!input)
+		return -ENOMEM;
+	life = kzalloc(sizeof(*life), GFP_KERNEL);
+	if (!life) {
+		kfree(input);
+		return -ENOMEM;
+	}
+	args = strim(input);
+	field = strsep(&args, " ");
+	if (kstrtouint(field, 10, &life->count) ||
+	    !life->count || life->count > ZRAM_TIME_BUCKETS)
+		goto out;
+	for (i = 0; i < life->count; i++) {
+		field = strsep(&args, " ");
+		if (!field || kstrtouint(field, 10, &life->seconds[i]) ||
+		    (i && life->seconds[i] <= life->seconds[i - 1]))
+			goto out;
+	}
+	if (args)
+		goto out;
+
+	down_write(&zram->init_lock);
+	if (init_done(zram)) {
+		life = rcu_replace_pointer(zram->life, life,
+					    lockdep_is_held(&zram->init_lock));
+		ret = len;
+	}
+	up_write(&zram->init_lock);
+out:
+	kfree_rcu(life, rcu);
+	kfree(input);
+	return ret;
+}
+
+static ssize_t avg_size_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	return sysfs_emit(buf, "%8lld\n", atomic64_read(&dev_to_zram(dev)->stats.avg_size));
+}
+
+static ssize_t origin_pages_max_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%8lld\n",
+			  atomic64_read(&dev_to_zram(dev)->stats.origin_pages_max));
+}
+
+static ssize_t wb_pages_max_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	return sysfs_emit(buf, "%8lld\n",
+			  atomic64_read(&dev_to_zram(dev)->stats.wb_pages_max));
+}
+
+static DEVICE_ATTR_RW(time_list);
+static DEVICE_ATTR_RO(pages_life);
+static DEVICE_ATTR_RO(avg_size);
+static DEVICE_ATTR_RO(origin_pages_max);
+static DEVICE_ATTR_RO(wb_pages_max);
+#endif
+
 static void zram_clear_idle(struct zram *zram, u32 index)
 {
 	zram->table[index].flags &= ~(BIT(ZRAM_IDLE) | ZRAM_IDLE_MASK);
@@ -660,7 +838,12 @@ retry:
 	if (test_and_set_bit(blk_idx, zram->bitmap))
 		goto retry;
 
+#ifdef CONFIG_ZRAM_SHENG
+	zram_update_peak(&zram->stats.wb_pages_max,
+			 atomic64_inc_return(&zram->stats.bd_count));
+#else
 	atomic64_inc(&zram->stats.bd_count);
+#endif
 	return blk_idx;
 }
 
@@ -964,6 +1147,19 @@ static int read_from_bdev(struct zram *zram, struct bio_vec *bvec,
 static void free_block_bdev(struct zram *zram, unsigned long blk_idx) {};
 #endif
 
+static void zram_accessed(struct zram *zram, u32 index)
+{
+#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
+	ktime_t now = ktime_get_boottime();
+
+#ifdef CONFIG_ZRAM_SHENG
+	zram_record_life(zram, zram->table[index].ac_time, now);
+#endif
+	zram->table[index].ac_time = now;
+#endif
+	zram_clear_idle(zram, index);
+}
+
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 
 static struct dentry *zram_debugfs_root;
@@ -976,12 +1172,6 @@ static void zram_debugfs_create(void)
 static void zram_debugfs_destroy(void)
 {
 	debugfs_remove_recursive(zram_debugfs_root);
-}
-
-static void zram_accessed(struct zram *zram, u32 index)
-{
-	zram_clear_idle(zram, index);
-	zram->table[index].ac_time = ktime_get_boottime();
 }
 
 static ssize_t read_block_state(struct file *file, char __user *buf,
@@ -1067,10 +1257,6 @@ static void zram_debugfs_unregister(struct zram *zram)
 #else
 static void zram_debugfs_create(void) {};
 static void zram_debugfs_destroy(void) {};
-static void zram_accessed(struct zram *zram, u32 index)
-{
-	zram_clear_idle(zram, index);
-};
 static void zram_debugfs_register(struct zram *zram) {};
 static void zram_debugfs_unregister(struct zram *zram) {};
 #endif
@@ -1299,7 +1485,7 @@ static void zram_free_page(struct zram *zram, size_t index)
 {
 	unsigned long handle;
 
-#ifdef CONFIG_ZRAM_MEMORY_TRACKING
+#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
 	zram->table[index].ac_time = 0;
 #endif
 	zram_clear_idle(zram, index);
@@ -1560,8 +1746,11 @@ out:
 	}
 	zram_slot_unlock(zram, index);
 
-	/* Update stats */
+#ifdef CONFIG_ZRAM_SHENG
+	zram_update_average(zram, atomic64_inc_return(&zram->stats.pages_stored));
+#else
 	atomic64_inc(&zram->stats.pages_stored);
+#endif
 	return ret;
 }
 
@@ -1817,6 +2006,9 @@ out:
 
 static void zram_reset_device(struct zram *zram)
 {
+#ifdef CONFIG_ZRAM_SHENG
+	struct zram_lifetime *life;
+#endif
 	struct zcomp *comp;
 	u64 disksize;
 
@@ -1836,12 +2028,17 @@ static void zram_reset_device(struct zram *zram)
 	set_capacity_and_notify(zram->disk, 0);
 	part_stat_set_all(zram->disk->part0, 0);
 
-	up_write(&zram->init_lock);
-	/* I/O operation under all of CPU are done so let's free */
+#ifdef CONFIG_ZRAM_SHENG
+	life = rcu_replace_pointer(zram->life, NULL,
+				   lockdep_is_held(&zram->init_lock));
+	kfree_rcu(life, rcu);
+#endif
+	/* Keep reinitialization out until the old table has been released. */
 	zram_meta_free(zram, disksize);
 	memset(&zram->stats, 0, sizeof(zram->stats));
 	zcomp_destroy(comp);
 	reset_bdev(zram);
+	up_write(&zram->init_lock);
 }
 
 static ssize_t disksize_store(struct device *dev,
@@ -1850,6 +2047,10 @@ static ssize_t disksize_store(struct device *dev,
 	u64 disksize;
 	struct zcomp *comp;
 	struct zram *zram = dev_to_zram(dev);
+#ifdef CONFIG_ZRAM_SHENG
+	static const u32 seconds[] = { 60, 120, 180, 300, 600 };
+	struct zram_lifetime *life;
+#endif
 	int err;
 
 	disksize = memparse(buf, NULL);
@@ -1881,6 +2082,19 @@ static ssize_t disksize_store(struct device *dev,
 		goto out_free_meta;
 	}
 
+#ifdef CONFIG_ZRAM_SHENG
+	life = kzalloc(sizeof(*life), GFP_KERNEL);
+	if (!life) {
+		zcomp_destroy(comp);
+		err = -ENOMEM;
+		goto out_free_meta;
+	}
+	life->count = ARRAY_SIZE(seconds);
+	memcpy(life->seconds, seconds, sizeof(seconds));
+	rcu_assign_pointer(zram->life, life);
+	zram->first_sample = 0;
+	zram->last_sample = 0;
+#endif
 	zram->comp = comp;
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
@@ -1990,6 +2204,11 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_mem_used_max.attr,
 	&dev_attr_idle.attr,
 #ifdef CONFIG_ZRAM_SHENG
+	&dev_attr_time_list.attr,
+	&dev_attr_pages_life.attr,
+	&dev_attr_avg_size.attr,
+	&dev_attr_origin_pages_max.attr,
+	&dev_attr_wb_pages_max.attr,
 	&dev_attr_new.attr,
 	&dev_attr_new_stat.attr,
 	&dev_attr_idle_stat.attr,
@@ -2039,6 +2258,9 @@ static int zram_add(void)
 		goto out_free_dev;
 	device_id = ret;
 
+#ifdef CONFIG_ZRAM_SHENG
+	spin_lock_init(&zram->sample_lock);
+#endif
 	zram->low_compress_ratio = 50;
 	init_rwsem(&zram->init_lock);
 #ifdef CONFIG_ZRAM_WRITEBACK
