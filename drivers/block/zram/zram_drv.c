@@ -960,6 +960,29 @@ put_entry:
 #define HUGE_WRITEBACK 1
 #define IDLE_WRITEBACK 2
 
+static int zram_parse_idle(const char *buf, unsigned long *limit, unsigned int *age)
+{
+	char *input, *args, *field;
+	int ret = -EINVAL;
+
+	if (sysfs_streq(buf, "idle"))
+		return 0;
+	if (!IS_ENABLED(CONFIG_ZRAM_SHENG) || strncmp(buf, "idle ", 5))
+		return -EINVAL;
+	args = input = kstrdup(buf + 5, GFP_KERNEL);
+	if (!input)
+		return -ENOMEM;
+	field = strsep(&args, " ");
+	if (kstrtoul(field, 10, limit))
+		goto out;
+	if (args && kstrtouint(args, 10, age))
+		goto out;
+	*age = min_t(unsigned int, *age, ZRAM_IDLE_MAX);
+	ret = 0;
+out:
+	kfree(input);
+	return ret;
+}
 
 static ssize_t writeback_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
@@ -973,10 +996,15 @@ static ssize_t writeback_store(struct device *dev,
 	ssize_t ret = len;
 	int mode, err;
 	struct zram_backing *entry = NULL;
+	unsigned long limit = ULONG_MAX;
+	unsigned int age = 1;
 
-	if (sysfs_streq(buf, "idle"))
+	if (!strncmp(buf, "idle", 4)) {
+		err = zram_parse_idle(buf, &limit, &age);
+		if (err)
+			return err;
 		mode = IDLE_WRITEBACK;
-	else if (sysfs_streq(buf, "huge"))
+	} else if (sysfs_streq(buf, "huge"))
 		mode = HUGE_WRITEBACK;
 	else {
 		if (strncmp(buf, PAGE_WB_SIG, sizeof(PAGE_WB_SIG) - 1))
@@ -1008,27 +1036,23 @@ static ssize_t writeback_store(struct device *dev,
 		goto release_init_lock;
 	}
 
+	if (atomic_cmpxchg(&zram->post_processing, 0, 1)) {
+		ret = -EAGAIN;
+		goto release_init_lock;
+	}
 	page = alloc_page(GFP_KERNEL);
 	if (!page) {
 		ret = -ENOMEM;
-		goto release_init_lock;
+		goto finish;
 	}
 
-	for (; nr_pages != 0; index++, nr_pages--) {
+	for (; nr_pages && limit; index++, nr_pages--) {
 		struct bio_vec bvec;
 
 		cond_resched();
 		bvec.bv_page = page;
 		bvec.bv_len = PAGE_SIZE;
 		bvec.bv_offset = 0;
-
-		spin_lock(&zram->wb_limit_lock);
-		if (zram->wb_limit_enable && !zram->bd_wb_limit) {
-			spin_unlock(&zram->wb_limit_lock);
-			ret = -EIO;
-			break;
-		}
-		spin_unlock(&zram->wb_limit_lock);
 
 		zram_slot_lock(zram, index);
 		if (!zram_allocated(zram, index))
@@ -1039,8 +1063,12 @@ static ssize_t writeback_store(struct device *dev,
 				zram_test_flag(zram, index, ZRAM_UNDER_WB))
 			goto next;
 
+		if (IS_ENABLED(CONFIG_ZRAM_SHENG) &&
+		    !zram_test_flag(zram, index, ZRAM_COMPRESS_LOW))
+			goto next;
 		if (mode == IDLE_WRITEBACK &&
-			  !zram_test_flag(zram, index, ZRAM_IDLE))
+		    (!zram_test_flag(zram, index, ZRAM_IDLE) ||
+		     zram_idle_count(zram, index) < age))
 			goto next;
 		if (mode == HUGE_WRITEBACK &&
 			  !zram_test_flag(zram, index, ZRAM_HUGE))
@@ -1053,6 +1081,15 @@ static ssize_t writeback_store(struct device *dev,
 		/* Need for hugepage writeback racing */
 		zram_set_flag(zram, index, ZRAM_IDLE);
 		zram_slot_unlock(zram, index);
+		spin_lock(&zram->wb_limit_lock);
+		if (zram->wb_limit_enable &&
+		    zram->bd_wb_limit < (1UL << (PAGE_SHIFT - 12))) {
+			spin_unlock(&zram->wb_limit_lock);
+			ret = -EIO;
+			goto cancel;
+		}
+		spin_unlock(&zram->wb_limit_lock);
+
 		if (!entry) {
 			entry = kmalloc(sizeof(*entry), GFP_NOIO);
 			if (!entry) {
@@ -1068,7 +1105,9 @@ static ssize_t writeback_store(struct device *dev,
 			}
 			refcount_set(&entry->refs, 1);
 		}
-		if (zram_bvec_read(zram, &bvec, index, 0, NULL)) {
+		err = zram_bvec_read(zram, &bvec, index, 0, NULL);
+		if (err) {
+			ret = err;
 			zram_slot_lock(zram, index);
 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
 			zram_clear_idle(zram, index);
@@ -1102,6 +1141,12 @@ static ssize_t writeback_store(struct device *dev,
 		}
 
 		atomic64_inc(&zram->stats.bd_writes);
+		limit--;
+		spin_lock(&zram->wb_limit_lock);
+		if (zram->wb_limit_enable)
+			zram->bd_wb_limit -= min_t(u64, zram->bd_wb_limit,
+						 1UL << (PAGE_SHIFT - 12));
+		spin_unlock(&zram->wb_limit_lock);
 		/*
 		 * We released zram_slot_lock so need to check if the slot was
 		 * changed. If there is freeing for the slot, we can catch it
@@ -1125,10 +1170,6 @@ static ssize_t writeback_store(struct device *dev,
 		zram->table[index].backing = entry;
 		entry = NULL;
 		atomic64_inc(&zram->stats.pages_stored);
-		spin_lock(&zram->wb_limit_lock);
-		if (zram->wb_limit_enable && zram->bd_wb_limit > 0)
-			zram->bd_wb_limit -=  1UL << (PAGE_SHIFT - 12);
-		spin_unlock(&zram->wb_limit_lock);
 next:
 		zram_slot_unlock(zram, index);
 	}
@@ -1137,11 +1178,15 @@ next:
 cancel:
 	zram_slot_lock(zram, index);
 	zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+	if (mode != IDLE_WRITEBACK)
+		zram_clear_idle(zram, index);
 	zram_slot_unlock(zram, index);
 out:
 	if (entry)
 		zram_put_backing(zram, entry);
 	__free_page(page);
+finish:
+	atomic_set(&zram->post_processing, 0);
 release_init_lock:
 	up_read(&zram->init_lock);
 

@@ -98,6 +98,7 @@ struct zram {
 	struct gendisk *disk;
 	/* Prevent concurrent execution of device init */
 	struct rw_semaphore init_lock;
+	atomic_t post_processing;
 	/*
 	 * the number of pages zram can consume for storing compressed data
 	 */
