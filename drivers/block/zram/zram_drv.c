@@ -2543,7 +2543,7 @@ static void __zram_make_request(struct zram *zram, struct bio *bio)
 			if (zram_bvec_rw(zram, &bv, index, offset,
 					 bio_op(bio), bio) < 0) {
 				bio->bi_status = BLK_STS_IOERR;
-				break;
+				goto out;
 			}
 
 			bv.bv_offset += bv.bv_len;
@@ -2552,6 +2552,7 @@ static void __zram_make_request(struct zram *zram, struct bio *bio)
 			update_position(&index, &offset, &bv);
 		} while (unwritten);
 	}
+out:
 	bio_end_io_acct(bio, start_time);
 	bio_endio(bio);
 }
