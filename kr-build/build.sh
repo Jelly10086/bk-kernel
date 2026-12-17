@@ -157,6 +157,9 @@ make_kernel -s include/config/kernel.release
     die "生成的内核版本与 kr-build/version 不符"
 log "内核版本 - $kernel_release"
 grep -qx 'CONFIG_ZSMALLOC_CHAIN_SIZE=8' "$OUT_DIR/.config" || die 'zsmalloc链长配置不符'
+for option in ZSMALLOC=m ZRAM=m ZRAM_WRITEBACK=y; do
+    grep -qx "CONFIG_$option" "$OUT_DIR/.config" || die "缺少配置：CONFIG_$option"
+done
 log "编译 Image.gz 与 GKI 模块"
 phase=编译和链接
 make_kernel -j"$JOBS" Image.gz modules
