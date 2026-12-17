@@ -4081,7 +4081,7 @@ static inline void util_est_update(struct cfs_rq *cfs_rq,
 		return;
 	}
 
-	if (sched_feat(UTIL_EST_DECAY) && ue.ewma > ue.enqueued) {
+	if (sched_local_feat(UTIL_EST_DECAY) && ue.ewma > ue.enqueued) {
 		/* A contended task did not get all of its requested CPU time. */
 		if (ue.enqueued + UTIL_EST_MARGIN < READ_ONCE(p->se.avg.runnable_avg))
 			goto done;

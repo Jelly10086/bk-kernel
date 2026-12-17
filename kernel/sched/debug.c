@@ -55,6 +55,13 @@ EXPORT_SYMBOL_GPL(sched_feat_names);
 
 #undef SCHED_FEAT
 
+DEFINE_STATIC_KEY_ARRAY_FALSE(sched_local_keys, SCHED_LOCAL_NR);
+
+static const char * const sched_local_names[SCHED_LOCAL_NR] = {
+	[SCHED_LOCAL_UTIL_EST_DECAY] = "UTIL_EST_DECAY",
+	[SCHED_LOCAL_RUNNABLE_BOOST] = "RUNNABLE_BOOST",
+};
+
 static int sched_feat_show(struct seq_file *m, void *v)
 {
 	int i;
@@ -63,6 +70,11 @@ static int sched_feat_show(struct seq_file *m, void *v)
 		if (!(sysctl_sched_features & (1UL << i)))
 			seq_puts(m, "NO_");
 		seq_printf(m, "%s ", sched_feat_names[i]);
+	}
+	for (i = 0; i < SCHED_LOCAL_NR; i++) {
+		if (!static_key_enabled(&sched_local_keys[i]))
+			seq_puts(m, "NO_");
+		seq_printf(m, "%s ", sched_local_names[i]);
 	}
 	seq_puts(m, "\n");
 
@@ -109,8 +121,16 @@ static int sched_feat_set(char *cmp)
 	}
 
 	i = match_string(sched_feat_names, __SCHED_FEAT_NR, cmp);
-	if (i < 0)
-		return i;
+	if (i < 0) {
+		i = match_string(sched_local_names, SCHED_LOCAL_NR, cmp);
+		if (i < 0)
+			return i;
+		if (neg)
+			static_branch_disable_cpuslocked(&sched_local_keys[i]);
+		else
+			static_branch_enable_cpuslocked(&sched_local_keys[i]);
+		return 0;
+	}
 
 	if (neg) {
 		sysctl_sched_features &= ~(1UL << i);

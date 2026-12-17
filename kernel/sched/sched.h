@@ -2053,6 +2053,20 @@ static const_debug __maybe_unused unsigned int sysctl_sched_features =
 
 #endif /* SCHED_DEBUG */
 
+/* The exported sched_feat_keys and sched_feat_names arrays are GKI ABI. */
+#ifdef CONFIG_SCHED_DEBUG
+enum {
+	SCHED_LOCAL_UTIL_EST_DECAY,
+	SCHED_LOCAL_RUNNABLE_BOOST,
+	SCHED_LOCAL_NR,
+};
+
+extern struct static_key_false sched_local_keys[SCHED_LOCAL_NR];
+#define sched_local_feat(x) static_branch_unlikely(&sched_local_keys[SCHED_LOCAL_##x])
+#else
+#define sched_local_feat(x) false
+#endif
+
 extern struct static_key_false sched_numa_balancing;
 extern struct static_key_false sched_schedstats;
 
@@ -3125,7 +3139,7 @@ static inline bool schedutil_active(int cpu) { return false; }
 
 static inline bool runnable_boost(int cpu)
 {
-	return sched_feat(RUNNABLE_BOOST) && schedutil_active(cpu);
+	return sched_local_feat(RUNNABLE_BOOST) && schedutil_active(cpu);
 }
 
 static inline unsigned long cpu_util_cfs_boost(struct rq *rq)
