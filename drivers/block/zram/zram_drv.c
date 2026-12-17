@@ -354,16 +354,13 @@ out:
 	spin_unlock(&zram->sample_lock);
 }
 
-static void zram_record_life(struct zram *zram, ktime_t before, ktime_t now)
+static void zram_record_life(struct zram *zram, u64 elapsed)
 {
 	struct zram_lifetime *life;
 	u64 seconds;
 	int i;
 
-	if (!before)
-		return;
-
-	seconds = div_u64(now - before, NSEC_PER_SEC);
+	seconds = div_u64(elapsed, NSEC_PER_SEC);
 	rcu_read_lock();
 	life = rcu_dereference(zram->life);
 	if (life) {
@@ -1509,13 +1506,25 @@ static inline void drain_backing_reads(struct zram *zram) {}
 
 static void zram_accessed(struct zram *zram, u32 index)
 {
-#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
+#ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	ktime_t now = ktime_get_boottime();
 
 #ifdef CONFIG_ZRAM_SHENG
-	zram_record_life(zram, zram->table[index].ac_time, now);
+	if (zram->table[index].ac_time)
+		zram_record_life(zram, now - zram->table[index].ac_time);
 #endif
 	zram->table[index].ac_time = now;
+#elif defined(CONFIG_ZRAM_SHENG)
+	unsigned long *flags = &zram->table[index].flags;
+	u64 before = FIELD_GET(ZRAM_TIME_MASK, *flags);
+	u64 now = (ktime_get_boottime_ns() >> ZRAM_TIME_SHIFT) + 1;
+
+	if (before) {
+		u64 ticks = (now - before) & FIELD_MAX(ZRAM_TIME_MASK);
+
+		zram_record_life(zram, ticks << ZRAM_TIME_SHIFT);
+	}
+	*flags = (*flags & ~ZRAM_TIME_MASK) | FIELD_PREP(ZRAM_TIME_MASK, now);
 #endif
 	zram_clear_idle(zram, index);
 }
@@ -2025,8 +2034,10 @@ out:
 /* The slot is locked unless the device is being reset. */
 static void zram_free_page(struct zram *zram, size_t index)
 {
-#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
+#ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	zram->table[index].ac_time = 0;
+#elif defined(CONFIG_ZRAM_SHENG)
+	zram->table[index].flags &= ~ZRAM_TIME_MASK;
 #endif
 	if (zram_allocated(zram, index)) {
 		zram_release_object(zram, index);

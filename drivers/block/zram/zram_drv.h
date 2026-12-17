@@ -57,6 +57,12 @@ enum zram_pageflags {
 #define ZRAM_IDLE_MAX 10
 #define ZRAM_IDLE_MASK GENMASK(__NR_ZRAM_PAGEFLAGS + 3, __NR_ZRAM_PAGEFLAGS)
 
+#if defined(CONFIG_ZRAM_SHENG) && !defined(CONFIG_ZRAM_MEMORY_TRACKING)
+/* Keep the 64-bit slot at two words. At 4 KiB this gives 35 bits of 4 ms ticks. */
+#define ZRAM_TIME_MASK GENMASK(BITS_PER_LONG - 1, __NR_ZRAM_PAGEFLAGS + 9)
+#define ZRAM_TIME_SHIFT (PAGE_SHIFT + 10)
+#endif
+
 /*-- Data structures */
 
 /* Allocated for each disk page */
@@ -67,7 +73,7 @@ struct zram_table_entry {
 		struct zram_backing *backing;
 	};
 	unsigned long flags;
-#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_SHENG)
+#ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	ktime_t ac_time;
 #endif
 };
