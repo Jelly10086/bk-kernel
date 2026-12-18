@@ -37,12 +37,7 @@ class ModulePackageTests(unittest.TestCase):
                 return {'vermagic': 'test-release SMP', 'version': 'P2',
                         'srcversion': '0123456789ABCDEF012345678'}[args[2]]
 
-            def allocator(_out, destination):
-                destination.mkdir()
-                (destination / 'zsmalloc.ko').write_bytes(b'allocator fixture')
-
             with patch.object(module_package, 'built_metadata', return_value=metadata), \
-                    patch.object(module_package, 'stage_allocator', side_effect=allocator), \
                     patch.object(module_package.subprocess, 'check_output', side_effect=modinfo):
                 bundle = module_package.package(out, root / 'dist', lkm, root / 'clang')
             with zipfile.ZipFile(bundle / 'bkk-control-P2-261018.zip') as archive:
@@ -54,6 +49,9 @@ class ModulePackageTests(unittest.TestCase):
                 self.assertTrue((archive.getinfo('performance.sh').external_attr >> 16) & stat.S_IXUSR)
                 self.assertTrue((archive.getinfo('bin/wait-screen').external_attr >> 16) & stat.S_IXUSR)
                 self.assertIn('author=RinnRei', archive.read('module.prop').decode())
+                self.assertEqual([n for n in archive.namelist() if n.endswith('.ko')], ['bkk_perf.ko'])
+                self.assertFalse(any(n.startswith('zsmalloc/') for n in archive.namelist()))
+                self.assertNotIn('post-fs-data.sh', archive.namelist())
                 self.assertEqual(archive.testzip(), None)
                 self.assertFalse(any(name.startswith(('Image', 'META-INF/', 'system/')) for name in archive.namelist()))
             for line in (bundle / 'bkk-control-SHA256SUMS').read_text().splitlines():

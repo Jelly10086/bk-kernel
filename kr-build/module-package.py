@@ -12,7 +12,6 @@ import sys
 import tempfile
 import zipfile
 from version import built_metadata
-from zsmalloc import stage_allocator
 
 
 def digest(path: Path) -> str:
@@ -51,7 +50,7 @@ def package(out: Path, dist: Path, module: Path, clang: Path) -> Path:
     source = Path(__file__).with_name('modules') / 'bkk-control'
     required = ['webroot/bkControl.js', 'webroot/bridge.js', 'webroot/index.html',
                 'webroot/style.css', 'webroot/LICENSE-miuix.txt', 'bin/bkk-log-exporter.apk',
-                'performance.sh', 'performance-sample.sh',
+                'performance.sh', 'performance-sample.sh', 'memory-info.sh',
                 'webroot/LICENSE-remixicon.txt',
                 'webroot/composeResources/org.bkkernel.control.generated.resources/drawable/play_fill.svg',
                 'webroot/composeResources/org.bkkernel.control.generated.resources/drawable/stop_fill.svg',
@@ -62,7 +61,6 @@ def package(out: Path, dist: Path, module: Path, clang: Path) -> Path:
         stage = Path(temp)
         installer = stage / 'installer'
         shutil.copytree(source, installer)
-        stage_allocator(out, installer / 'zsmalloc')
         prop = installer / 'module.prop'
         prop.write_text(prop.read_text().replace('@REVISION@', revision).replace('@VERSION_CODE@', str(code)))
         shutil.copy2(module, installer / 'bkk_perf.ko')
@@ -84,7 +82,9 @@ def package(out: Path, dist: Path, module: Path, clang: Path) -> Path:
         archive = bundle / archive_name
         shutil.copy2(module, bundle / module_name)
         manifest = {p.relative_to(installer).as_posix() for p in installer.rglob('*') if p.is_file()}
-        if any(name.startswith(('Image', 'tools/', 'META-INF/', 'system/')) for name in manifest):
+        if {name for name in manifest if name.endswith('.ko')} != {'bkk_perf.ko'}:
+            raise ValueError('控制模块只能包含灰烬模式LKM')
+        if any(name.startswith(('Image', 'tools/', 'META-INF/', 'system/', 'zsmalloc/')) for name in manifest):
             raise ValueError('控制模块包含内核或系统覆盖文件')
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as target:
             for name in sorted(manifest):

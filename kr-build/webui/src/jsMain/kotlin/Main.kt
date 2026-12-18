@@ -115,6 +115,8 @@ private data class ControlState(
     val runtimeMode: String = "unknown",
     val captureState: String = "idle",
     val captureRetry: Boolean = false,
+    val recompressMode: String = "auto",
+    val recompressState: String = "waiting_kernel",
 )
 
 private data class ExecResult(val errno: Int, val stdout: String, val stderr: String)
@@ -146,7 +148,16 @@ private fun parseState(text: String, previous: ControlState): ControlState {
         runtimeMode = values["runtime_mode"] ?: previous.runtimeMode,
         captureState = values["performance_state"] ?: previous.captureState,
         captureRetry = values["performance_retry"]?.let { it == "1" } ?: previous.captureRetry,
+        recompressMode = values["recompress_mode"] ?: previous.recompressMode,
+        recompressState = values["recompress_state"] ?: previous.recompressState,
     )
+}
+
+private fun recompressSummary(state: ControlState): String = when (state.recompressState) {
+    "active" -> "息屏空闲自动压缩冷页"
+    "disabled" -> "已关闭"
+    "stopped" -> "未运行"
+    else -> "等待配套内核"
 }
 
 private fun runtimeLabel(mode: String): String = when (mode) {
@@ -637,6 +648,8 @@ private fun PolicyPager(
     val scrollBehavior = MiuixScrollBehavior()
     val modeValues = listOf("disabled", "manual", "auto")
     val modeLabels = listOf("关闭", "开启", "自动")
+    val recompValues = listOf("disabled", "auto")
+    val recompLabels = listOf("关闭", "自动")
     Scaffold(
         topBar = {
             TopAppBar(
@@ -667,6 +680,18 @@ private fun PolicyPager(
                         selectedIndex = modeValues.indexOf(state.mode).coerceAtLeast(0),
                         enabled = !busy && state.kernelCompatible,
                         onSelectedIndexChange = { onSetValue("mode", modeValues[it]) },
+                    )
+                }
+            }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    OverlayDropdownPreference(
+                        title = "冷页二次压缩",
+                        summary = recompressSummary(state),
+                        items = recompLabels,
+                        selectedIndex = recompValues.indexOf(state.recompressMode).coerceAtLeast(0),
+                        enabled = !busy && state.recompressState != "waiting_kernel",
+                        onSelectedIndexChange = { onSetValue("recompress", recompValues[it]) },
                     )
                 }
             }

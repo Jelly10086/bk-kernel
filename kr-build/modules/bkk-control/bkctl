@@ -7,6 +7,8 @@ BB=/data/adb/ksu/bin/busybox
 REQUEST=/sys/kernel/bkk_control/request
 STATUS=/sys/kernel/bkk_control/status
 CONFIG=$STATE/control.conf
+RECOMP_CONFIG=$STATE/recompress.conf
+ZRAM=/sys/block/zram0
 LOG=$STATE/control.log
 
 die() { echo "[ERROR] $*" >&2; exit 1; }
@@ -191,6 +193,57 @@ daemon() {
     done
 }
 
+read_recompress_mode() {
+    RECOMP_MODE=$(sed -n 's/^mode=//p' "$RECOMP_CONFIG" 2>/dev/null || true)
+    case "$RECOMP_MODE" in auto|disabled) ;; *) RECOMP_MODE=auto ;; esac
+}
+set_recompress_mode() {
+    printf 'mode=%s\n' "$1" > "$RECOMP_CONFIG.tmp"
+    mv -f "$RECOMP_CONFIG.tmp" "$RECOMP_CONFIG"
+}
+print_recompress_runtime() {
+    CWB=unsupported
+    if [ -r "$ZRAM/compressed_writeback" ]; then
+        VAL=$(cat "$ZRAM/compressed_writeback" 2>/dev/null || true)
+        case "$VAL" in 0|1) CWB=$VAL ;; esac
+    fi
+    if [ -r "$ZRAM/auto_recompress" ]; then
+        AUTO=$(cat "$ZRAM/auto_recompress" 2>/dev/null || true)
+        case "$AUTO" in
+            1) RMODE=auto; RSTATE=active ;;
+            0) RMODE=disabled; RSTATE=disabled ;;
+            *) read_recompress_mode; RMODE=$RECOMP_MODE; RSTATE=waiting_kernel ;;
+        esac
+    else
+        read_recompress_mode
+        RMODE=$RECOMP_MODE
+        RSTATE=waiting_kernel
+    fi
+    printf 'recompress_mode=%s\nrecompress_state=%s\ncompressed_writeback=%s\n' "$RMODE" "$RSTATE" "$CWB"
+}
+apply_recompress_mode() {
+    [ -w "$ZRAM/auto_recompress" ] || die '当前内核不支持自动冷页二次压缩'
+    case "$1" in
+        auto) printf '1\n' > "$ZRAM/auto_recompress" || die '开启自动冷页二次压缩失败' ;;
+        disabled) printf '0\n' > "$ZRAM/auto_recompress" || die '关闭自动冷页二次压缩失败' ;;
+        *) die '二次压缩模式无效' ;;
+    esac
+    set_recompress_mode "$1"
+    log "recompress=$1"
+}
+run_recompress_once() {
+    [ -w "$ZRAM/recompress" ] || die '当前内核不支持冷页二次压缩'
+    [ "$(cat "$ZRAM/initstate" 2>/dev/null || true)" = 1 ] || die 'zram0未初始化'
+    [ -n "$(cat "$ZRAM/recomp_algorithm" 2>/dev/null || true)" ] || die '未配置二次压缩算法'
+    read -r _ BEFORE _ < "$ZRAM/mm_stat" || die '无法读取mm_stat'
+    printf 'type=idle max_pages=4096\n' > "$ZRAM/recompress" || die '冷页二次压缩失败'
+    printf 'type=huge max_pages=2048\n' > "$ZRAM/recompress" || true
+    read -r _ AFTER _ < "$ZRAM/mm_stat" || die '无法读取mm_stat'
+    SAVED=0
+    [ "$BEFORE" -gt "$AFTER" ] && SAVED=$((BEFORE - AFTER))
+    printf 'before_bytes=%s\nafter_bytes=%s\nsaved_bytes=%s\n' "$BEFORE" "$AFTER" "$SAVED"
+}
+
 get_runtime() {
     "$BB" flock 9
     read_mode
@@ -232,6 +285,7 @@ get_runtime() {
     else
         printf 'performance_state=idle\nperformance_retry=0\n'
     fi
+    print_recompress_runtime
 }
 
 get_all() {
@@ -300,9 +354,12 @@ collect_log() {
     fi
     printf 'cpu_temperature=%s\nbattery_temperature=%s\n' "$CPU_TEMP" "$BATTERY_TEMP" >> "$WORK/overview.txt"
     uname -a >> "$WORK/overview.txt"
-    for SOURCE in "$CONFIG" "$LOG" "$LOG.1" "$MODDIR/build-info.txt" "$MODDIR/module.prop" "$STATUS"; do
+    for SOURCE in "$CONFIG" "$RECOMP_CONFIG" "$LOG" "$LOG.1" "$MODDIR/build-info.txt" "$MODDIR/module.prop" "$STATUS"; do
         [ ! -r "$SOURCE" ] || cp "$SOURCE" "$WORK/$(basename "$SOURCE")"
     done
+    if [ -f "$MODDIR/memory-info.sh" ]; then
+        "$BB" sh "$MODDIR/memory-info.sh" status > "$WORK/memory-status.txt" 2>/dev/null || true
+    fi
     cat /proc/meminfo > "$WORK/meminfo.txt"
     dmesg | tail -n 1500 > "$WORK/dmesg.txt" || true
     CAPTURE=$(cat "$STATE/performance/latest" 2>/dev/null || true)
@@ -351,14 +408,19 @@ case "${1:-status}" in
             *) die '用法：bkctl perf start|stop|status' ;;
         esac
         ;;
-    retain)
-        case "${2:-status}" in apply|restore|status) ;; *) die '用法：bkctl retain apply|restore|status' ;; esac
-        exec "$MODDIR/retention.sh" "${2:-status}"
-        ;;
     memory)
-        case "${2:-status}" in status|enable|disable) ;; *) die '用法：bkctl memory status|enable|disable' ;; esac
-        [ -x "$MODDIR/zsmalloc/load.sh" ] || die '未安装配套分配器，需要与新内核一起构建'
-        exec "$MODDIR/zsmalloc/load.sh" "${2:-status}"
+        case "${2:-status}" in
+            inspect|status) exec "$BB" sh "$MODDIR/memory-info.sh" "${2:-status}" ;;
+            *) die '用法：bkctl memory inspect|status' ;;
+        esac
+        ;;
+    recompress)
+        case "${2:-status}" in
+            status) print_recompress_runtime ;;
+            auto|disabled) "$BB" flock 9; apply_recompress_mode "$2"; "$BB" flock -u 9 ;;
+            run) run_recompress_once ;;
+            *) die '用法：bkctl recompress auto|disabled|run|status' ;;
+        esac
         ;;
     get-all) get_all ;;
     get-runtime) get_runtime ;;
@@ -378,7 +440,14 @@ case "${1:-status}" in
         ;;
     daemon) daemon ;;
     set)
-        [ "$#" = 3 ] && [ "$2" = mode ] || die '用法：bkctl set mode disabled|auto|manual'
+        [ "$#" = 3 ] || die '用法：bkctl set mode disabled|auto|manual | bkctl set recompress auto|disabled'
+        if [ "$2" = recompress ]; then
+            "$BB" flock 9
+            apply_recompress_mode "$3"
+            "$BB" flock -u 9
+            exit 0
+        fi
+        [ "$2" = mode ] || die '用法：bkctl set mode disabled|auto|manual | bkctl set recompress auto|disabled'
         case "$3" in disabled|auto|manual) ;; *) die '模式无效' ;; esac
         "$BB" flock 9
         if [ "$3" = disabled ]; then
@@ -414,6 +483,10 @@ case "${1:-status}" in
         fi
         "$BB" flock -u 9
         [ "$MODE" = disabled ] || start_daemon
+        read_recompress_mode
+        if [ "$RECOMP_MODE" = disabled ] && [ -w "$ZRAM/auto_recompress" ]; then
+            printf '0\n' > "$ZRAM/auto_recompress" 2>/dev/null || true
+        fi
         ;;
     status)
         read_mode
@@ -422,5 +495,5 @@ case "${1:-status}" in
         if [ -r "$STATUS" ]; then cat "$STATUS"; else printf 'state=unloaded\n'; fi
         ;;
     log) tail -n 150 "$LOG" 2>/dev/null || true ;;
-    *) die '用法：bkctl status|get-all|get-runtime|set mode disabled/auto/manual|restore|log|collect-log|open-log NAME|cleanup-log NAME|perf start/stop/status|theme-seed' ;;
+    *) die '用法：bkctl status|get-all|get-runtime|set mode disabled/auto/manual|set recompress auto/disabled|restore|log|collect-log|open-log NAME|cleanup-log NAME|perf start/stop/status|memory status/inspect|recompress auto/disabled/run/status|theme-seed' ;;
 esac
