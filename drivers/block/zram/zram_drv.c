@@ -39,6 +39,11 @@
 #include <linux/completion.h>
 #include <linux/part_stat.h>
 #include <linux/kernel_read_file.h>
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+#include <linux/backlight.h>
+#include <linux/jiffies.h>
+#include <linux/thermal.h>
+#endif
 
 #include "zram_drv.h"
 
@@ -48,6 +53,9 @@ static DEFINE_MUTEX(zram_index_mutex);
 
 static int zram_major;
 static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
+#ifdef CONFIG_ZRAM_MULTI_COMP
+static const char *default_recomp_compressor = CONFIG_ZRAM_DEF_RECOMP;
+#endif
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
@@ -2307,18 +2315,144 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+#define ZRAM_AUTO_RECOMP_BOOT_DELAY	(120 * HZ)
+#define ZRAM_AUTO_RECOMP_POLL_ON	(60 * HZ)
+#define ZRAM_AUTO_RECOMP_SETTLE_DELAY	(15 * HZ)
+#define ZRAM_AUTO_RECOMP_SETTLE_TICKS	2
+#define ZRAM_AUTO_RECOMP_COOLDOWN	(1800 * HZ)
+#define ZRAM_AUTO_RECOMP_IDLE_RETRY	(120 * HZ)
+#define ZRAM_AUTO_RECOMP_MIN_PAGES	((256ULL << 20) >> PAGE_SHIFT)
+#define ZRAM_AUTO_RECOMP_THRESHOLD	0
+#define ZRAM_AUTO_RECOMP_IDLE_PAGES	4096
+#define ZRAM_AUTO_RECOMP_IDLE_BATCHES	6
+#define ZRAM_AUTO_RECOMP_HUGE_PAGES	2048
+#define ZRAM_AUTO_RECOMP_HUGE_BATCHES	2
+#define ZRAM_AUTO_RECOMP_MAX_BATT_MC	42000
+#define ZRAM_AUTO_RECOMP_MAX_SOC_MC	75000
+
+static bool zram_auto_recomp_screen_off(void)
+{
+#if IS_ENABLED(CONFIG_BACKLIGHT_CLASS_DEVICE)
+	struct backlight_device *bd;
+	bool off;
+
+	bd = backlight_device_get_by_name("panel0-backlight");
+	if (!bd)
+		return false;
+	off = READ_ONCE(bd->props.brightness) == 0;
+	put_device(&bd->dev);
+	return off;
+#else
+	return false;
+#endif
+}
+
+static bool zram_auto_recomp_thermal_ok(void)
+{
+#if IS_ENABLED(CONFIG_THERMAL)
+	static const char * const batt_zones[] = { "battery", "batt_therm" };
+	static const char * const cpu_zones[] = {
+		"cpuss-0", "cpuss-1", "cpuss-2", "cpuss-3"
+	};
+	struct thermal_zone_device *tz;
+	int i, temp;
+	bool batt_ok = false, cpu_ok = false;
+
+	for (i = 0; i < ARRAY_SIZE(batt_zones); i++) {
+		tz = thermal_zone_get_zone_by_name(batt_zones[i]);
+		if (IS_ERR(tz) || thermal_zone_get_temp(tz, &temp))
+			continue;
+		if (temp < 1000 || temp > 150000)
+			continue;
+		if (temp >= ZRAM_AUTO_RECOMP_MAX_BATT_MC)
+			return false;
+		batt_ok = true;
+	}
+	for (i = 0; i < ARRAY_SIZE(cpu_zones); i++) {
+		tz = thermal_zone_get_zone_by_name(cpu_zones[i]);
+		if (IS_ERR(tz) || thermal_zone_get_temp(tz, &temp))
+			continue;
+		if (temp < 1000 || temp > 150000)
+			continue;
+		if (temp >= ZRAM_AUTO_RECOMP_MAX_SOC_MC)
+			return false;
+		cpu_ok = true;
+	}
+	return batt_ok && cpu_ok;
+#else
+	return false;
+#endif
+}
+
+static bool zram_auto_recomp_should_abort(struct zram *zram)
+{
+	return !atomic_read(&zram->auto_recomp_enabled) ||
+	       !zram_auto_recomp_screen_off();
+}
+#endif
+
+static int zram_recompress_locked(struct zram *zram, struct zram_scan *scan,
+				  u64 limit, bool check_abort)
+{
+	struct zram_pp *pp;
+	struct page *page;
+	u64 processed = 0;
+	u32 index;
+	int ret;
+
+	if (!limit)
+		return 0;
+	if (atomic_cmpxchg(&zram->post_processing, 0, 1))
+		return -EAGAIN;
+
+	pp = kzalloc(sizeof(*pp), GFP_KERNEL);
+	page = alloc_page(GFP_KERNEL);
+	if (!pp || !page) {
+		ret = -ENOMEM;
+		goto finish;
+	}
+	ret = pp_scan(zram, pp, scan, 0, zram->disksize >> PAGE_SHIFT);
+	if (ret)
+		goto finish;
+	while (limit && pp_next(pp, &index)) {
+		cond_resched();
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+		if (check_abort && !(processed & 63) &&
+		    zram_auto_recomp_should_abort(zram)) {
+			ret = -EINTR;
+			break;
+		}
+#endif
+		zram_slot_lock(zram, index);
+		if (zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
+			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+			limit--;
+			processed++;
+			ret = recompress_slot(zram, index, page, scan);
+		}
+		zram_slot_unlock(zram, index);
+		if (!ret && !check_abort && fatal_signal_pending(current))
+			ret = -EINTR;
+		if (ret)
+			break;
+	}
+finish:
+	if (page)
+		__free_page(page);
+	pp_release(zram, pp);
+	return ret;
+}
+
 static ssize_t recompress_store(struct device *dev, struct device_attribute *attr,
 				const char *buf, size_t len)
 {
 	struct zram *zram = dev_to_zram(dev);
 	struct zram_scan scan = {};
-	struct zram_pp *pp;
-	struct page *page;
 	char *args, *input, *token, *value, *algo = NULL;
 	bool have_limit = false, have_threshold = false;
 	int priority = -1, ret = -EINVAL;
 	u64 limit = U64_MAX;
-	u32 index;
 
 	if (strnlen(buf, len) != len)
 		return -EINVAL;
@@ -2367,43 +2501,8 @@ static ssize_t recompress_store(struct device *dev, struct device_attribute *att
 	if (!init_done(zram) || priority < 1 || !zram->comps[priority] ||
 	    scan.threshold >= huge_class_size)
 		goto unlock;
-	if (!limit) {
-		ret = 0;
-		goto unlock;
-	}
-	if (atomic_cmpxchg(&zram->post_processing, 0, 1)) {
-		ret = -EAGAIN;
-		goto unlock;
-	}
-
 	scan.priority = priority;
-	pp = kzalloc(sizeof(*pp), GFP_KERNEL);
-	page = alloc_page(GFP_KERNEL);
-	if (!pp || !page) {
-		ret = -ENOMEM;
-		goto finish;
-	}
-	ret = pp_scan(zram, pp, &scan, 0, zram->disksize >> PAGE_SHIFT);
-	if (ret)
-		goto finish;
-	while (limit && pp_next(pp, &index)) {
-		cond_resched();
-		zram_slot_lock(zram, index);
-		if (zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
-			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
-			limit--;
-			ret = recompress_slot(zram, index, page, &scan);
-		}
-		zram_slot_unlock(zram, index);
-		if (!ret && fatal_signal_pending(current))
-			ret = -EINTR;
-		if (ret)
-			break;
-	}
-finish:
-	if (page)
-		__free_page(page);
-	pp_release(zram, pp);
+	ret = zram_recompress_locked(zram, &scan, limit, false);
 unlock:
 	up_read(&zram->init_lock);
 out:
@@ -2411,6 +2510,150 @@ out:
 	return ret ?: len;
 }
 static DEVICE_ATTR_WO(recompress);
+
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+static void zram_auto_recomp_run_batches(struct zram *zram, int priority,
+					 unsigned int mode, u64 max_pages,
+					 int max_batches, bool *did_work,
+					 bool *aborted)
+{
+	struct zram_scan scan = {
+		.priority = priority,
+		.mode = mode,
+		.threshold = ZRAM_AUTO_RECOMP_THRESHOLD,
+	};
+	int batch, ret;
+	s64 before, after;
+
+	if (scan.threshold >= huge_class_size)
+		return;
+	for (batch = 0; batch < max_batches; batch++) {
+		if (zram_auto_recomp_should_abort(zram) ||
+		    !zram_auto_recomp_thermal_ok()) {
+			*aborted = true;
+			return;
+		}
+		before = atomic64_read(&zram->stats.compr_data_size);
+		ret = zram_recompress_locked(zram, &scan, max_pages, true);
+		if (ret == -EINTR) {
+			*aborted = true;
+			return;
+		}
+		if (ret)
+			return;
+		*did_work = true;
+		after = atomic64_read(&zram->stats.compr_data_size);
+		if (after >= before)
+			return;
+	}
+}
+
+static void zram_auto_recomp_work_fn(struct work_struct *work)
+{
+	struct zram *zram = container_of(to_delayed_work(work), struct zram,
+					 auto_recomp_work);
+	unsigned long next_delay = ZRAM_AUTO_RECOMP_POLL_ON;
+	int priority;
+	bool did_work = false, aborted = false;
+
+	if (!atomic_read(&zram->auto_recomp_enabled))
+		return;
+	if (!down_read_trylock(&zram->init_lock)) {
+		next_delay = ZRAM_AUTO_RECOMP_SETTLE_DELAY;
+		goto reschedule;
+	}
+	priority = find_algorithm(zram, 1, -1, NULL);
+	if (!init_done(zram) || priority < 1 || !zram->comps[priority]) {
+		up_read(&zram->init_lock);
+		return;
+	}
+	if (!zram_auto_recomp_screen_off()) {
+		zram->auto_recomp_off_ticks = 0;
+		next_delay = ZRAM_AUTO_RECOMP_POLL_ON;
+		goto unlock;
+	}
+	if (zram->auto_recomp_has_run &&
+	    time_before(jiffies, zram->auto_recomp_last_jiffies +
+				 ZRAM_AUTO_RECOMP_COOLDOWN)) {
+		next_delay = ZRAM_AUTO_RECOMP_IDLE_RETRY;
+		goto unlock;
+	}
+	if (zram->auto_recomp_off_ticks < ZRAM_AUTO_RECOMP_SETTLE_TICKS) {
+		zram->auto_recomp_off_ticks++;
+		next_delay = ZRAM_AUTO_RECOMP_SETTLE_DELAY;
+		goto unlock;
+	}
+	if ((u64)atomic64_read(&zram->stats.pages_stored) <
+		    ZRAM_AUTO_RECOMP_MIN_PAGES ||
+	    !zram_auto_recomp_thermal_ok()) {
+		next_delay = ZRAM_AUTO_RECOMP_IDLE_RETRY;
+		goto unlock;
+	}
+
+	zram_auto_recomp_run_batches(zram, priority, PP_IDLE,
+				     ZRAM_AUTO_RECOMP_IDLE_PAGES,
+				     ZRAM_AUTO_RECOMP_IDLE_BATCHES,
+				     &did_work, &aborted);
+	if (!aborted)
+		zram_auto_recomp_run_batches(zram, priority, PP_HUGE,
+					     ZRAM_AUTO_RECOMP_HUGE_PAGES,
+					     ZRAM_AUTO_RECOMP_HUGE_BATCHES,
+					     &did_work, &aborted);
+
+	zram->auto_recomp_off_ticks = 0;
+	if (did_work && !aborted) {
+		zram->auto_recomp_last_jiffies = jiffies;
+		zram->auto_recomp_has_run = true;
+	}
+	next_delay = aborted ? ZRAM_AUTO_RECOMP_POLL_ON
+			     : ZRAM_AUTO_RECOMP_IDLE_RETRY;
+unlock:
+	up_read(&zram->init_lock);
+reschedule:
+	if (atomic_read(&zram->auto_recomp_enabled))
+		queue_delayed_work(system_power_efficient_wq,
+				   &zram->auto_recomp_work, next_delay);
+}
+
+static ssize_t auto_recompress_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	return sysfs_emit(buf, "%d\n",
+			  atomic_read(&zram->auto_recomp_enabled) ? 1 : 0);
+}
+
+static ssize_t auto_recompress_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool enabled;
+	bool should_queue = false;
+
+	if (kstrtobool(buf, &enabled))
+		return -EINVAL;
+	if (!enabled) {
+		atomic_set(&zram->auto_recomp_enabled, 0);
+		cancel_delayed_work_sync(&zram->auto_recomp_work);
+		return len;
+	}
+	if (atomic_xchg(&zram->auto_recomp_enabled, 1))
+		return len;
+	down_read(&zram->init_lock);
+	WRITE_ONCE(zram->auto_recomp_off_ticks, 0);
+	should_queue = init_done(zram) &&
+		       find_algorithm(zram, 1, -1, NULL) >= 1;
+	up_read(&zram->init_lock);
+	if (should_queue)
+		queue_delayed_work(system_power_efficient_wq,
+				   &zram->auto_recomp_work,
+				   ZRAM_AUTO_RECOMP_SETTLE_DELAY);
+	return len;
+}
+static DEVICE_ATTR_RW(auto_recompress);
+#endif
 #endif
 
 static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
@@ -2673,6 +2916,27 @@ static void destroy_compressors(struct zram *zram)
 	}
 }
 
+static void zram_init_default_params(struct zram *zram)
+{
+	strscpy(zram->params[0].name, default_compressor,
+		sizeof(zram->params[0].name));
+#ifdef CONFIG_ZRAM_WRITEBACK
+	zram->compressed_wb = IS_ENABLED(CONFIG_ZRAM_COMPRESSED_WRITEBACK_DEFAULT);
+#endif
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	if (default_recomp_compressor[0] &&
+	    strcmp(default_recomp_compressor, zram->params[0].name) &&
+	    zcomp_available_algorithm(default_recomp_compressor))
+		strscpy(zram->params[1].name, default_recomp_compressor,
+			sizeof(zram->params[1].name));
+#endif
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+	atomic_set(&zram->auto_recomp_enabled, 1);
+	zram->auto_recomp_has_run = false;
+	zram->auto_recomp_off_ticks = 0;
+#endif
+}
+
 static void zram_reset_device(struct zram *zram)
 {
 #ifdef CONFIG_ZRAM_SHENG
@@ -2681,6 +2945,10 @@ static void zram_reset_device(struct zram *zram)
 	int i;
 	u64 disksize;
 
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+	atomic_set(&zram->auto_recomp_enabled, 0);
+	cancel_delayed_work_sync(&zram->auto_recomp_work);
+#endif
 	down_write(&zram->init_lock);
 
 	zram->limit_pages = 0;
@@ -2707,14 +2975,13 @@ static void zram_reset_device(struct zram *zram)
 reset_params:
 #ifdef CONFIG_ZRAM_WRITEBACK
 	zram->wb_limit_enable = false;
-	zram->compressed_wb = false;
 	zram->wb_batch_size = ZRAM_WB_BATCH_DEFAULT;
 	zram->bd_wb_limit = 0;
 	zram->nr_pages = 0;
 #endif
 	for (i = 0; i < ZRAM_MAX_COMPS; i++)
 		zcomp_reset_params(&zram->params[i]);
-	strscpy(zram->params[0].name, default_compressor, sizeof(zram->params[0].name));
+	zram_init_default_params(zram);
 	reset_bdev(zram);
 	up_write(&zram->init_lock);
 }
@@ -2779,6 +3046,13 @@ static ssize_t disksize_store(struct device *dev,
 #endif
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+	if (atomic_read(&zram->auto_recomp_enabled) &&
+	    find_algorithm(zram, 1, -1, NULL) >= 1)
+		queue_delayed_work(system_power_efficient_wq,
+				   &zram->auto_recomp_work,
+				   ZRAM_AUTO_RECOMP_BOOT_DELAY);
+#endif
 	up_write(&zram->init_lock);
 
 	return len;
@@ -2903,6 +3177,9 @@ static struct attribute *zram_disk_attrs[] = {
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	&dev_attr_recomp_algorithm.attr,
 	&dev_attr_recompress.attr,
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+	&dev_attr_auto_recompress.attr,
+#endif
 #endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_backing_dev.attr,
@@ -2953,6 +3230,9 @@ static int zram_add(void)
 #endif
 	zram->low_compress_ratio = 50;
 	init_rwsem(&zram->init_lock);
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+	INIT_DELAYED_WORK(&zram->auto_recomp_work, zram_auto_recomp_work_fn);
+#endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	spin_lock_init(&zram->wb_limit_lock);
 	zram->wb_batch_size = ZRAM_WB_BATCH_DEFAULT;
@@ -3005,7 +3285,7 @@ static int zram_add(void)
 		blk_queue_max_write_zeroes_sectors(zram->disk->queue, UINT_MAX);
 
 	blk_queue_flag_set(QUEUE_FLAG_STABLE_WRITES, zram->disk->queue);
-	strscpy(zram->params[0].name, default_compressor, sizeof(zram->params[0].name));
+	zram_init_default_params(zram);
 	ret = device_add_disk(NULL, zram->disk, zram_disk_attr_groups);
 	if (ret) {
 		blk_cleanup_disk(zram->disk);
@@ -3042,6 +3322,10 @@ static int zram_remove(struct zram *zram)
 	/* Drain I/O and sysfs writers before releasing the last configuration. */
 	del_gendisk(zram->disk);
 	zram_reset_device(zram);
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+	atomic_set(&zram->auto_recomp_enabled, 0);
+	cancel_delayed_work_sync(&zram->auto_recomp_work);
+#endif
 
 	pr_info("Removed device: %s\n", zram->disk->disk_name);
 	blk_cleanup_disk(zram->disk);

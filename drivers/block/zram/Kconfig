@@ -68,6 +68,15 @@ config ZRAM_WRITEBACK
 
 	 See Documentation/admin-guide/blockdev/zram.rst for more information.
 
+config ZRAM_COMPRESSED_WRITEBACK_DEFAULT
+	bool "Enable compressed writeback by default"
+	depends on ZRAM_WRITEBACK
+	default y if ZRAM_SHENG
+	help
+	  Write back compressed pages to the backing device without
+	  decompressing them first unless disabled via
+	  /sys/block/zramX/compressed_writeback before initialization.
+
 config ZRAM_SHENG
 	bool "Xiaomi ExtM compatibility for sheng"
 	depends on ZRAM_WRITEBACK && 64BIT
@@ -82,6 +91,24 @@ config ZRAM_MULTI_COMP
 	help
 	  Allow up to three optional compressors for post-processing
 	  pages already stored in zram.
+
+config ZRAM_DEF_RECOMP
+	string "Default zram recompression algorithm"
+	depends on ZRAM_MULTI_COMP
+	default "zstd" if ZRAM_SHENG && CRYPTO_ZSTD
+	default ""
+	help
+	  Optional secondary compressor pre-registered at priority 1 for
+	  post-processing cold pages via /sys/block/zramX/recompress.
+
+config ZRAM_AUTO_RECOMPRESS
+	bool "Automatic screen-off cold page recompression"
+	depends on ZRAM_MULTI_COMP && ZRAM_SHENG
+	default y
+	help
+	  Periodically recompress idle and huge zram pages in bounded
+	  batches when the display is off and temperatures are within
+	  safe limits. Controlled via /sys/block/zramX/auto_recompress.
 
 config ZRAM_BACKEND_LZ4HC
 	bool "LZ4HC compression with optional dictionaries"

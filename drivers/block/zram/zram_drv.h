@@ -16,6 +16,7 @@
 #define _ZRAM_DRV_H_
 
 #include <linux/rwsem.h>
+#include <linux/workqueue.h>
 #include <linux/zsmalloc.h>
 #include <linux/crypto.h>
 
@@ -150,6 +151,13 @@ struct zram {
 	struct block_device *bdev;
 	unsigned long *bitmap;
 	unsigned long nr_pages;
+#endif
+#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
+	struct delayed_work auto_recomp_work;
+	unsigned long auto_recomp_last_jiffies;
+	atomic_t auto_recomp_enabled;
+	bool auto_recomp_has_run;
+	u8 auto_recomp_off_ticks;
 #endif
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	struct dentry *debugfs_dir;
