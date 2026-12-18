@@ -16,7 +16,7 @@ import urllib.request
 import zipfile
 from datetime import datetime, timezone
 from version import built_metadata, built_version, package_version, version_template
-from zsmalloc import stage_allocator
+from zsmalloc import check_builtin
 
 
 def fetch_anykernel(cache: Path, commit: str) -> Path:
@@ -105,9 +105,22 @@ def zip_tree(source: Path, target: Path) -> None:
                          "META-INF/com/google/android/update-binary"):
             if relative not in archive.namelist():
                 raise ValueError(f"ZIP 缺少文件：{relative}")
-        if any(name.startswith(('module/', 'modules/')) or (name.endswith('.ko') and name != 'allocator/zsmalloc.ko')
-               for name in archive.namelist()):
-            raise ValueError('AK3不能包含独立控制模块')
+        if any(n.endswith('.ko') or n.startswith(('module/', 'modules/', 'allocator/'))
+               for n in archive.namelist()):
+            raise ValueError('AK3 不应包含独立模块')
+
+
+def check_image(image: Path, config: bytes, release: str) -> None:
+    with gzip.open(image, "rb") as stream:
+        data = stream.read()
+    if data[56:60] != b"ARM\x64":
+        raise ValueError("Image.gz 不是 ARM64 内核镜像")
+    if b"Linux version " + release.encode() + b" " not in data:
+        raise ValueError("镜像与 kernel.release 不一致")
+    start = data.find(b"IKCFG_ST\x1f\x8b\x08")
+    end = data.find(b"IKCFG_ED", start + 8)
+    if start < 0 or end < 0 or gzip.decompress(data[start + 8:end]) != config:
+        raise ValueError("镜像内核配置与 .config 不一致")
 
 
 def main() -> None:
@@ -135,7 +148,11 @@ def main() -> None:
     for path in (image, *inputs.values()):
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"缺少构建产物：{path}")
-    config = (out / ".config").read_text().splitlines()
+    config_data = inputs["gki.config"].read_bytes()
+    config = set(config_data.decode().splitlines())
+    if {"CONFIG_KSU=y", "CONFIG_KSU=m"}.intersection(config) or any(
+            path.endswith("/kernelsu.ko") for path in (out / "modules.builtin").read_text().splitlines()):
+        raise ValueError("检测到旧版 KernelSU 构建产物，请重新构建纯净内核")
     if "CONFIG_REKERNEL_X=y" not in config:
         raise ValueError("内核没有启用内建 ReKernel-X")
     release = inputs["kernel.release"].read_text().strip()
@@ -151,16 +168,16 @@ def main() -> None:
         if "-android13-8" not in release:
             raise ValueError(f"内核版本与 android13-5.15 / KMI 8 不符：{release}")
         version = package_version(version, release_version.group(1))
-    with gzip.open(image, "rb") as stream:
-        if stream.read(64)[56:60] != b"ARM\x64":
-            raise ValueError("Image.gz 不是 ARM64 内核镜像")
-        while stream.read(1024 * 1024):
-            pass
+    metadata = built_metadata(out)
+    if not release.removesuffix("-dirty").endswith("-c" + metadata["KERNEL_COMMIT"][:12]):
+        raise ValueError("构建提交与内核版本不一致")
+    check_builtin(out, config)
+    check_image(image, config_data, release)
     source = fetch_anykernel(args.cache_dir.resolve(), args.anykernel_commit)
     args.dist_dir.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%d-%H%M%S-%f")
-    package_date = built_metadata(out)["PACKAGE_DATE"]
+    package_date = metadata["PACKAGE_DATE"]
     name = f"bkk-{version}-AK3"
     destination = args.dist_dir.resolve() / f"{name}-{stamp}"
     with tempfile.TemporaryDirectory(prefix=".package-", dir=args.dist_dir) as temp:
@@ -174,10 +191,6 @@ def main() -> None:
                 shutil.copy2(source / license_name, installer / license_name)
         shutil.copy2(image, installer / "Image.gz")
         shutil.copy2(inputs["kernel.release"], installer / "kernel.release")
-        stage_allocator(out, installer / 'allocator')
-        shutil.copy2(Path(__file__).with_name('ak3-memory.sh'), installer / 'tools/bkk-memory.sh')
-        shutil.copy2(Path(__file__).with_name('modules') / 'bkk-zsmalloc/entry.sh',
-                     installer / 'tools/bkk-zsmalloc-entry.sh')
         template = Path(__file__).with_name("anykernel.sh").read_text()
         template, count = re.subn(r"^kernel\.string=.*$", f"kernel.string=bkk-{version}", template, flags=re.MULTILINE)
         if count != 1:
@@ -190,7 +203,6 @@ def main() -> None:
         zip_tree(installer, zip_path)
         for relative, path in inputs.items():
             shutil.copy2(path, bundle / relative)
-        shutil.copy2(installer / 'allocator/build-info.txt', bundle / 'zsmalloc-build-info.txt')
         files = sorted(bundle.iterdir())
         (bundle / "SHA256SUMS").write_text("".join(
             f"{checksum(path)}  {path.name}\n" for path in files

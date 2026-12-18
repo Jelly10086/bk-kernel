@@ -54,9 +54,6 @@ jobs:
           version=$(bash kr-build/set-version.sh --print "$PACKAGE_VERSION")
           printf 'PACKAGE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
 
-      - name: Checkout pinned BakaSU with history
-        run: git submodule update --init KernelSU
-
       - name: Prepare hosted runner
         run: |
           set -euo pipefail
@@ -236,18 +233,19 @@ jobs:
           control_bundle=$(dirname -- "${controls[0]}")
           (cd "$control_bundle" && sha256sum --check bkk-control-SHA256SUMS)
           python3 - "${packages[0]}" "${controls[0]}" <<'PY'
+          from pathlib import Path
           import sys
           import zipfile
+          config = set(Path(sys.argv[1]).with_name('gki.config').read_text().splitlines())
+          assert {'CONFIG_ZRAM=y', 'CONFIG_ZSMALLOC=y', 'CONFIG_ZRAM_SHENG=y', 'CONFIG_ZRAM_WRITEBACK=y'} <= config
+          assert not {'CONFIG_KSU=m', 'CONFIG_KSU=y'} & config
           with zipfile.ZipFile(sys.argv[1]) as kernel, zipfile.ZipFile(sys.argv[2]) as control:
-              assert [n for n in kernel.namelist() if n.endswith('.ko')] == ['allocator/zsmalloc.ko']
-              assert not any(n.startswith(('module/', 'modules/')) for n in kernel.namelist())
-              assert not any(n.startswith(('Image', 'tools/', 'META-INF/')) for n in control.namelist())
-              assert 'bkk_perf.ko' in control.namelist()
-              assert kernel.read('allocator/zsmalloc.ko') == control.read('zsmalloc/zsmalloc.ko')
-              assert kernel.read('allocator/build-info.txt') == control.read('zsmalloc/build-info.txt')
+              assert not any(n.endswith('.ko') or n.startswith(('module/', 'modules/', 'allocator/')) for n in kernel.namelist())
+              assert not any(n.startswith(('Image', 'tools/', 'META-INF/', 'zsmalloc/')) for n in control.namelist())
+              assert [n for n in control.namelist() if n.endswith('.ko')] == ['bkk_perf.ko']
           PY
           mkdir -p "$RUNNER_TEMP/release-metadata"
-          cp -- "$bundle"/{SHA256SUMS,kernel.release,build-info.txt,gki.config,Module.symvers,zsmalloc-build-info.txt} "$RUNNER_TEMP/release-metadata/"
+          cp -- "$bundle"/{SHA256SUMS,kernel.release,build-info.txt,gki.config,Module.symvers} "$RUNNER_TEMP/release-metadata/"
           cp -- "$control_bundle"/{bkk-control-SHA256SUMS,bkk-control-build-info.txt} "$RUNNER_TEMP/release-metadata/"
 
       - name: Upload checksums and build metadata

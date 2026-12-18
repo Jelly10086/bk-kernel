@@ -76,12 +76,6 @@ if [[ -n "${CCACHE:-}" ]]; then
     require_commands "$CCACHE"
     kernel_cc="$CCACHE clang"
 fi
-[[ -f "$KERNEL_DIR/KernelSU/kernel/Kbuild" ]] || die "先执行 git submodule update --init KernelSU"
-[[ $(git -C "$KERNEL_DIR/KernelSU" rev-parse --is-shallow-repository) == false ]] || \
-    die "BakaSU 版本号需要完整历史：git -C KernelSU fetch --unshallow"
-submodule_head=$(git -C "$KERNEL_DIR/KernelSU" rev-parse HEAD)
-submodule_pin=$(git -C "$KERNEL_DIR" ls-files -s KernelSU | awk '{print $2}')
-[[ "$submodule_head" == "$submodule_pin" ]] || die "KernelSU 与仓库固定的提交不符"
 pkg-config --exists libelf openssl || die "缺少 libelf-dev 或 libssl-dev"
 [[ $(uname -m) == x86_64 ]] || die "此 GoogleClang 包需要 x86_64 Linux"
 if [[ "${1:-}" == --check ]]; then
@@ -140,8 +134,9 @@ log "内核名称 - $kernel_release"
 log "编译缓存 - ${CCACHE:-disabled}"
 phase=生成配置
 make_kernel gki_defconfig
+make_kernel sheng.config
 for symbol in LRU_GEN LRU_GEN_ENABLED RCU_EXPERT RCU_NOCB_CPU RCU_LAZY \
-    KSU KSU_TRACEPOINT_HOOK REKERNEL_X ANDROID_VENDOR_HOOKS KPROBES KALLSYMS_ALL \
+    MODULES REKERNEL_X ANDROID_VENDOR_HOOKS KPROBES KALLSYMS_ALL \
     PER_VMA_LOCK SPECULATIVE_PAGE_FAULT ANDROID_KABI_RESERVE \
     ANDROID_BINDER_IPC CGROUP_FREEZER NETFILTER INET SYSVIPC POSIX_MQUEUE \
     USER_NS PID_NS IPC_NS NET_NS LTO_CLANG_FULL CFI_CLANG MODVERSIONS DEBUG_INFO_BTF; do
@@ -157,7 +152,10 @@ make_kernel -s include/config/kernel.release
     die "生成的内核版本与 kr-build/version 不符"
 log "内核版本 - $kernel_release"
 grep -qx 'CONFIG_ZSMALLOC_CHAIN_SIZE=8' "$OUT_DIR/.config" || die 'zsmalloc链长配置不符'
-for option in ZSMALLOC=m ZRAM=m ZRAM_WRITEBACK=y; do
+for option in ZSMALLOC=y ZRAM=y ZRAM_WRITEBACK=y ZRAM_SHENG=y \
+    ZRAM_MULTI_COMP=y ZRAM_BACKEND_LZ4HC=y \
+    ZRAM_COMPRESSED_WRITEBACK_DEFAULT=y 'ZRAM_DEF_RECOMP="zstd"' \
+    ZRAM_AUTO_RECOMPRESS=y; do
     grep -qx "CONFIG_$option" "$OUT_DIR/.config" || die "缺少配置：CONFIG_$option"
 done
 log "编译 Image.gz 与 GKI 模块"
@@ -172,7 +170,6 @@ grep -E '[[:space:]]rkx_init([.][^[:space:]]*)?$' "$OUT_DIR/vmlinux-symbols.txt"
     die "vmlinux 中没有内建 ReKernel-X 初始化函数"
 {
     printf 'KERNEL_COMMIT=%s\n' "$(git -C "$KERNEL_DIR" rev-parse HEAD)"
-    printf 'KERNELSU_COMMIT=%s\n' "$submodule_head"
     printf 'CLANG_COMMIT=%s\nCLANG_PACKAGE=%s\n' "$CLANG_COMMIT" "$CLANG_PACKAGE"
     printf 'ANYKERNEL_COMMIT=%s\nJOBS=%s\n' "$ANYKERNEL_COMMIT" "$JOBS"
     printf 'KERNEL_RELEASE=%s\n' "$(cat "$OUT_DIR/include/config/kernel.release")"
@@ -182,8 +179,6 @@ grep -E '[[:space:]]rkx_init([.][^[:space:]]*)?$' "$OUT_DIR/vmlinux-symbols.txt"
     pahole --version
     git -C "$KERNEL_DIR" status --short
 } > "$OUT_DIR/build-info.txt"
-phase=zsmalloc签名
-python3 "$KR_BUILD_DIR/zsmalloc.py" --out-dir "$OUT_DIR"
 phase=AK3打包
 PACKAGE_VERSION="$PACKAGE_VERSION" OUT_DIR="$OUT_DIR" DIST_DIR="$DIST_DIR" bash "$KR_BUILD_DIR/pack.sh"
 phase=bkk-control打包
