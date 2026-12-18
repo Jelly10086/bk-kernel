@@ -9,6 +9,7 @@
 #include <linux/export.h>
 #include <linux/extable.h>
 #include <linux/moduleloader.h>
+#include <linux/zsmalloc.h>
 #include <linux/module_signature.h>
 #include <linux/trace_events.h>
 #include <linux/init.h>
@@ -3909,6 +3910,12 @@ static int add_unformed_module(struct module *mod)
 {
 	int err;
 	struct module *old;
+
+#if defined(CONFIG_ZRAM_SHENG) && defined(CONFIG_ZRAM)
+	/* Android still requests the stock pair from system_dlkm. */
+	if (zram_builtin_module(mod->name))
+		return -EEXIST;
+#endif
 
 	mod->state = MODULE_STATE_UNFORMED;
 

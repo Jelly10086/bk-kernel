@@ -2520,6 +2520,10 @@ void zs_destroy_pool(struct zs_pool *pool)
 }
 EXPORT_SYMBOL_GPL(zs_destroy_pool);
 
+#if defined(CONFIG_ZRAM_SHENG) && defined(CONFIG_ZRAM)
+bool zs_initialized __ro_after_init;
+#endif
+
 static int __init zs_init(void)
 {
 	int ret;
@@ -2538,6 +2542,9 @@ static int __init zs_init(void)
 #endif
 
 	zs_stat_init();
+#if defined(CONFIG_ZRAM_SHENG) && defined(CONFIG_ZRAM)
+	zs_initialized = true;
+#endif
 
 	return 0;
 

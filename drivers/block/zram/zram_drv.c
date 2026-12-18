@@ -3134,10 +3134,26 @@ static void destroy_devices(void)
 	cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
 }
 
+#if defined(CONFIG_ZRAM_SHENG) && defined(CONFIG_ZRAM)
+static bool zram_initialized __ro_after_init;
+
+bool zram_builtin_module(const char *name)
+{
+	return (zs_initialized && !strcmp(name, "zsmalloc")) ||
+	       (zram_initialized && !strcmp(name, "zram"));
+}
+#endif
+
 static int __init zram_init(void)
 {
 	int ret;
 
+#if defined(CONFIG_ZRAM_SHENG) && defined(CONFIG_ZRAM)
+	if (!zs_initialized) {
+		pr_err("zsmalloc is unavailable\n");
+		return -ENODEV;
+	}
+#endif
 	BUILD_BUG_ON(__NR_ZRAM_PAGEFLAGS + 4 > BITS_PER_LONG);
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	BUILD_BUG_ON(__NR_ZRAM_PAGEFLAGS + 9 > BITS_PER_LONG);
@@ -3173,6 +3189,9 @@ static int __init zram_init(void)
 		num_devices--;
 	}
 
+#if defined(CONFIG_ZRAM_SHENG) && defined(CONFIG_ZRAM)
+	zram_initialized = true;
+#endif
 	return 0;
 
 out_error:

@@ -38,6 +38,11 @@ struct zs_pool_stats {
 	atomic_long_t pages_compacted;
 };
 
+#if defined(CONFIG_ZRAM_SHENG) && defined(CONFIG_ZRAM)
+extern bool zs_initialized;
+bool zram_builtin_module(const char *name);
+#endif
+
 struct zs_pool;
 struct scatterlist;
 
