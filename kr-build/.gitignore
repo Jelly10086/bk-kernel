@@ -1,0 +1,5 @@
+/out/
+/dist/
+/.cache/
+/__pycache__/
+/.device

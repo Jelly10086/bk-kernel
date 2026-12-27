@@ -1,0 +1,39 @@
+#!/sbin/sh
+# AnyKernel3 installer template, based on osm0sis/AnyKernel3
+
+properties() { '
+kernel.string=bkk-@VERSION@
+do.devicecheck=@DO_DEVICECHECK@
+do.modules=0
+do.systemless=1
+do.cleanup=1
+do.cleanuponabort=0
+@DEVICE_NAMES@
+supported.versions=
+supported.patchlevels=
+supported.vendorpatchlevels=
+'; }
+
+BLOCK=@BLOCK@
+IS_SLOT_DEVICE=1
+SLOT_SELECT=active
+RAMDISK_COMPRESSION=auto
+PATCH_VBMETA_FLAG=0
+NO_VBMETA_PARTITION_PATCH=1
+
+. tools/ak3-core.sh
+ui_print "kernel by Github@Jelly10086"
+[ -s "$AKHOME/kernel.release" ] || abort 'Missing kernel.release. Aborting...'
+ui_print "Kernel: $(cat "$AKHOME/kernel.release")"
+ui_print "Target: $BLOCK"
+split_boot
+flash_boot
+
+image_size=$(wc -c < "$AKHOME/boot-new.img")
+[ "$image_size" -gt 0 ] || abort 'Empty repacked boot image. Aborting...'
+sync
+expected_hash=$(sha256sum "$AKHOME/boot-new.img" | cut -d' ' -f1)
+[ "${#expected_hash}" -eq 64 ] || abort 'Unable to hash repacked boot image. Aborting...'
+actual_hash=$(head -c "$image_size" "$BLOCK" | sha256sum | cut -d' ' -f1)
+[ "$actual_hash" = "$expected_hash" ] || abort 'Boot readback mismatch. Flash verification failed.'
+ui_print 'Boot write verified. Reboot to use this kernel.'
