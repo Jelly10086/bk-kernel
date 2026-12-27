@@ -10,7 +10,7 @@ Debian / Ubuntu：
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y bc bison build-essential ca-certificates cpio curl dwarves flex git kmod libelf-dev libssl-dev openssl pkg-config python3 rsync zlib1g-dev
+sudo apt-get install -y bc bison build-essential ca-certificates cpio curl dwarves flex git kmod libdw-dev libelf-dev libssl-dev openssl pkg-config python3 rsync zlib1g-dev
 ```
 
 若目标配置启用了 `CONFIG_RUST=y`，还需满足 `scripts/min-tool-version.sh` 要求的 `rustc` 与 `bindgen`。

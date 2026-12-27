@@ -122,7 +122,7 @@ if [[ -n "${CCACHE:-}" ]]; then
     require_commands "$CCACHE"
     kernel_cc="$CCACHE clang"
 fi
-pkg-config --exists libelf openssl || die "缺少 libelf-dev 或 libssl-dev"
+pkg-config --exists libelf libdw openssl || die "缺少 libelf-dev、libdw-dev 或 libssl-dev"
 [[ $(uname -m) == x86_64 ]] || die "此 GoogleClang 包需要 x86_64 Linux"
 
 if [[ "$mode" == check ]]; then
