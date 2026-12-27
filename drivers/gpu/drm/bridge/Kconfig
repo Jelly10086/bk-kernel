@@ -183,6 +183,8 @@ config DRM_LONTIUM_LT9611UXC
 	depends on OF
 	select DRM_PANEL_BRIDGE
 	select DRM_KMS_HELPER
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_HDMI_AUDIO_HELPER
 	select DRM_MIPI_DSI
 	select REGMAP_I2C
 	help
