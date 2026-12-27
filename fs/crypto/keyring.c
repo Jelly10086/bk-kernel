@@ -595,12 +595,23 @@ static inline bool fscrypt_valid_key_size(size_t size, u32 add_key_flags)
 static int fscrypt_provisioning_key_preparse(struct key_preparsed_payload *prep)
 {
 	const struct fscrypt_provisioning_key_payload *payload = prep->data;
+	u32 size_flags;
 
 	if (prep->datalen < sizeof(*payload))
 		return -EINVAL;
 
+	size_flags = payload->flags;
+	/*
+	 * Legacy Android userspace treated payload->flags as a zeroed
+	 * __reserved field even for hardware-wrapped keys. Actual key
+	 * interpretation is enforced when get_keyring_key() retrieves it.
+	 */
+	if (IS_ENABLED(CONFIG_FS_ENCRYPTION_LEGACY_PROVISIONING) &&
+	    !payload->flags)
+		size_flags = FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+
 	if (!fscrypt_valid_key_size(prep->datalen - sizeof(*payload),
-				    payload->flags))
+				    size_flags))
 		return -EINVAL;
 
 	if (payload->type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR &&
@@ -671,6 +682,7 @@ static int get_keyring_key(u32 key_id, u32 type, u32 flags,
 	key_ref_t ref;
 	struct key *key;
 	const struct fscrypt_provisioning_key_payload *payload;
+	bool legacy_wrapped;
 	int err;
 
 	ref = lookup_user_key(key_id, 0, KEY_NEED_SEARCH);
@@ -682,12 +694,23 @@ static int get_keyring_key(u32 key_id, u32 type, u32 flags,
 		goto bad_key;
 	payload = key->payload.data[0];
 
+	legacy_wrapped =
+		IS_ENABLED(CONFIG_FS_ENCRYPTION_LEGACY_PROVISIONING) &&
+		secret->android_compat && !payload->flags &&
+		flags == FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+
 	/*
 	 * Don't allow fscrypt v1 keys to be used as v2 keys and vice versa.
 	 * Similarly, don't allow hardware-wrapped keys to be used as
-	 * non-hardware-wrapped keys and vice versa.
+	 * non-hardware-wrapped keys and vice versa, unless the legacy Android
+	 * provisioning compat option allows a zero-flags payload retrieved
+	 * via the deprecated __flags ioctl field.
 	 */
-	if (payload->type != type || payload->flags != flags)
+	if (payload->type != type ||
+	    (payload->flags != flags && !legacy_wrapped))
+		goto bad_key;
+
+	if (!fscrypt_valid_key_size(key->datalen - sizeof(*payload), flags))
 		goto bad_key;
 
 	secret->size = key->datalen - sizeof(*payload);

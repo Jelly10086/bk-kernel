@@ -38,3 +38,15 @@ config FS_ENCRYPTION_ALGS
 config FS_ENCRYPTION_INLINE_CRYPT
 	bool
 	default y if FS_ENCRYPTION && BLOCK
+
+config FS_ENCRYPTION_LEGACY_PROVISIONING
+	bool "Legacy Android zero-flags fscrypt-provisioning key support"
+	depends on FS_ENCRYPTION
+	help
+	  Older Android userspace (e.g. VNDK 33 built against 5.15 kernels)
+	  leaves fscrypt_provisioning_key_payload::flags zeroed even when
+	  storing hardware-wrapped key material, and passes the wrapped-key
+	  flag via fscrypt_add_key_arg::__flags.
+
+	  Enable this only when booting legacy Android userspace that cannot
+	  be updated to set payload->flags. If unsure, say N.
