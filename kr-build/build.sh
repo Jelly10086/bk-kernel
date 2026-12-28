@@ -176,7 +176,7 @@ fi
 printf '%s\n' "$fingerprint" > "$OUT_DIR/.kr-build-toolchain"
 
 export PATH="$CLANG_DIR/bin:$PATH"
-export KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-Jelly10086}
+export KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-RinnRei}
 export KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-kr-build}
 export KBUILD_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP:-$(git -C "$KERNEL_DIR" show -s --format=%cD HEAD)}
 export KBUILD_BUILD_VERSION=${KBUILD_BUILD_VERSION:-1}
