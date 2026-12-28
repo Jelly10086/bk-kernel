@@ -2200,6 +2200,15 @@ static int elf_validity_cache_index_mod(struct load_info *info)
 	}
 
 	if (shdr->sh_size != sizeof(struct module)) {
+		if (info->name && info->name[0]) {
+			bool exists;
+
+			mutex_lock(&module_mutex);
+			exists = !!find_module(info->name);
+			mutex_unlock(&module_mutex);
+			if (exists)
+				return -EEXIST;
+		}
 		pr_err("module %s: .gnu.linkonce.this_module section size must match the kernel's built struct module size at run time\n",
 		       info->name ?: "(missing .modinfo section or name field)");
 		return -ENOEXEC;
