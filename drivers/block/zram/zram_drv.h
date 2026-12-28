@@ -157,6 +157,10 @@ struct zram {
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	struct dentry *debugfs_dir;
 #endif
+#ifdef CONFIG_ZRAM_IDLE_RECOMPRESS
+	struct delayed_work idle_recomp_work;
+	atomic_t idle_recomp_stop;
+#endif
 };
 
 bool init_done(struct zram *zram);

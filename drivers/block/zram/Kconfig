@@ -154,3 +154,14 @@ config ZRAM_ANDROID_IOCTL
 	 on a target process's virtual memory areas (VMAs) in zram. Then we can
 	 invoke the corresponding operations like writeback the compressed
 	 pages into the backing device.
+
+config ZRAM_IDLE_RECOMPRESS
+	bool "Enable opt-in screen-off thermal-gated idle recompression"
+	depends on ZRAM && ZRAM_MULTI_COMP && ZRAM_TRACK_ENTRY_ACTIME
+	default n
+	help
+	  Add an opt-in delayed workqueue on system_power_efficient_wq that
+	  recompresses idle huge pages using the secondary zram compressor
+	  only when the panel backlight is off and the battery temperature
+	  is below the configured limit. Controlled at runtime via
+	  /sys/module/zram/parameters/idle_recompress_enable (default off).

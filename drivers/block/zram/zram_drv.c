@@ -34,6 +34,11 @@
 #include <linux/part_stat.h>
 #include <linux/kernel_read_file.h>
 #include <linux/rcupdate.h>
+#ifdef CONFIG_ZRAM_IDLE_RECOMPRESS
+#include <linux/backlight.h>
+#include <linux/thermal.h>
+#include <linux/workqueue.h>
+#endif
 
 #include "zram_drv.h"
 #include "zram_ioctl.h"
@@ -2669,6 +2674,194 @@ out:
 	release_pp_ctl(zram, ctl);
 	return ret;
 }
+
+#ifdef CONFIG_ZRAM_IDLE_RECOMPRESS
+static bool idle_recompress_enable;
+static unsigned int idle_recompress_delay_s = 60;
+static int idle_recompress_max_temp_mc = 42000;
+static unsigned int idle_recompress_budget = 4096;
+
+module_param(idle_recompress_delay_s, uint, 0644);
+MODULE_PARM_DESC(idle_recompress_delay_s,
+		 "Delay in seconds between idle recompression checks");
+
+module_param(idle_recompress_max_temp_mc, int, 0644);
+MODULE_PARM_DESC(idle_recompress_max_temp_mc,
+		 "Maximum battery temperature in millicelsius for idle recompression");
+
+module_param(idle_recompress_budget, uint, 0644);
+MODULE_PARM_DESC(idle_recompress_budget,
+		 "Maximum number of pages to recompress per background run");
+
+static void zram_schedule_idle_recomp(struct zram *zram)
+{
+	unsigned int delay_s = READ_ONCE(idle_recompress_delay_s);
+
+	if (!READ_ONCE(idle_recompress_enable))
+		return;
+	if (atomic_read(&zram->idle_recomp_stop))
+		return;
+	if (!delay_s)
+		delay_s = 60;
+
+	queue_delayed_work(system_power_efficient_wq, &zram->idle_recomp_work,
+			   msecs_to_jiffies(delay_s * MSEC_PER_SEC));
+}
+
+static void zram_stop_idle_recomp(struct zram *zram)
+{
+	atomic_set(&zram->idle_recomp_stop, 1);
+	cancel_delayed_work_sync(&zram->idle_recomp_work);
+}
+
+static bool zram_display_is_off(void)
+{
+	struct backlight_device *bd;
+	bool blank;
+
+	bd = backlight_device_get_by_name("panel0-backlight");
+	if (!bd)
+		return false;
+
+	blank = backlight_is_blank(bd) || bd->props.brightness == 0;
+	put_device(&bd->dev);
+	return blank;
+}
+
+static bool zram_thermal_ok(void)
+{
+	struct thermal_zone_device *tz;
+	int temp;
+
+	tz = thermal_zone_get_zone_by_name("battery");
+	if (IS_ERR(tz))
+		return false;
+
+	if (thermal_zone_get_temp(tz, &temp))
+		return false;
+
+	return temp <= READ_ONCE(idle_recompress_max_temp_mc);
+}
+
+static void zram_idle_recomp_work_fn(struct work_struct *work)
+{
+	struct zram *zram = container_of(to_delayed_work(work), struct zram,
+					 idle_recomp_work);
+	struct zram_pp_ctl *ctl = NULL;
+	struct zram_pp_slot *pps;
+	struct page *page = NULL;
+	u64 budget;
+	unsigned int done = 0;
+
+	if (atomic_read(&zram->idle_recomp_stop) ||
+	    !READ_ONCE(idle_recompress_enable))
+		return;
+
+	if (!zram_display_is_off() || !zram_thermal_ok())
+		goto reschedule;
+
+	/* Back off immediately instead of blocking reset/sysfs writers. */
+	if (!down_write_trylock(&zram->dev_lock))
+		goto reschedule;
+
+	if (!init_done(zram) || !zram->disksize ||
+	    !zram->comps[ZRAM_SECONDARY_COMP])
+		goto unlock;
+
+	budget = READ_ONCE(idle_recompress_budget);
+	if (!budget)
+		goto unlock;
+
+	page = alloc_page(GFP_KERNEL | __GFP_NOWARN);
+	if (!page)
+		goto unlock;
+
+	ctl = init_pp_ctl();
+	if (!ctl)
+		goto unlock;
+
+	scan_slots_for_recompress(zram, RECOMPRESS_IDLE | RECOMPRESS_HUGE,
+				  ZRAM_SECONDARY_COMP, ctl);
+
+	while ((pps = select_pp_slot(ctl))) {
+		int err = 0;
+
+		if (!budget || atomic_read(&zram->idle_recomp_stop) ||
+		    !READ_ONCE(idle_recompress_enable))
+			break;
+		if ((done & 63) == 0 && !zram_display_is_off())
+			break;
+
+		slot_lock(zram, pps->index);
+		if (test_slot_flag(zram, pps->index, ZRAM_PP_SLOT))
+			err = recompress_slot(zram, pps->index, page, &budget,
+					      0, ZRAM_SECONDARY_COMP);
+		slot_unlock(zram, pps->index);
+		release_pp_slot(zram, pps);
+
+		if (err)
+			break;
+
+		done++;
+		cond_resched();
+	}
+
+unlock:
+	if (page)
+		__free_page(page);
+	if (ctl)
+		release_pp_ctl(zram, ctl);
+	up_write(&zram->dev_lock);
+reschedule:
+	zram_schedule_idle_recomp(zram);
+}
+
+static int zram_idle_recomp_arm_cb(int id, void *ptr, void *data)
+{
+	struct zram *zram = ptr;
+
+	atomic_set(&zram->idle_recomp_stop, 0);
+	zram_schedule_idle_recomp(zram);
+	return 0;
+}
+
+static int zram_idle_recomp_enable_set(const char *val,
+				       const struct kernel_param *kp)
+{
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+
+	if (READ_ONCE(idle_recompress_enable)) {
+		mutex_lock(&zram_index_mutex);
+		idr_for_each(&zram_index_idr, zram_idle_recomp_arm_cb, NULL);
+		mutex_unlock(&zram_index_mutex);
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops zram_idle_recomp_enable_ops = {
+	.set	= zram_idle_recomp_enable_set,
+	.get	= param_get_bool,
+};
+
+module_param_cb(idle_recompress_enable, &zram_idle_recomp_enable_ops,
+		&idle_recompress_enable, 0644);
+MODULE_PARM_DESC(idle_recompress_enable,
+		 "Enable screen-off thermal-gated idle recompression (default 0)");
+#endif /* CONFIG_ZRAM_IDLE_RECOMPRESS */
+#endif /* CONFIG_ZRAM_MULTI_COMP */
+
+#ifndef CONFIG_ZRAM_IDLE_RECOMPRESS
+static inline void zram_schedule_idle_recomp(struct zram *zram)
+{
+}
+
+static inline void zram_stop_idle_recomp(struct zram *zram)
+{
+}
 #endif
 
 static void zram_bio_discard(struct zram *zram, struct bio *bio)
@@ -2842,6 +3035,9 @@ static void zram_destroy_comps(struct zram *zram)
 
 static void zram_reset_device(struct zram *zram)
 {
+	/* Stop background worker before acquiring dev_lock to avoid ABBA. */
+	zram_stop_idle_recomp(zram);
+
 	guard(rwsem_write)(&zram->dev_lock);
 
 	zram->limit_pages = 0;
@@ -2903,6 +3099,10 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 	}
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
+#ifdef CONFIG_ZRAM_IDLE_RECOMPRESS
+	atomic_set(&zram->idle_recomp_stop, 0);
+#endif
+	zram_schedule_idle_recomp(zram);
 
 	return len;
 
@@ -3073,6 +3273,10 @@ static int zram_add(void)
 	device_id = ret;
 
 	init_rwsem(&zram->dev_lock);
+#ifdef CONFIG_ZRAM_IDLE_RECOMPRESS
+	INIT_DELAYED_WORK(&zram->idle_recomp_work, zram_idle_recomp_work_fn);
+	atomic_set(&zram->idle_recomp_stop, 0);
+#endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	zram->wb_batch_size = 32;
 	zram->compressed_wb = false;
@@ -3159,6 +3363,7 @@ static int zram_remove(struct zram *zram)
 	 */
 	zram_reset_device(zram);
 
+	zram_stop_idle_recomp(zram);
 	put_disk(zram->disk);
 	kfree(zram);
 	return 0;
