@@ -40,7 +40,7 @@ def version_template(value: str) -> str:
         prefix = re.sub(r"_\d+-$", "", value[:segment.start()])
         label = prefix.rstrip("_-") + suffix
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*_[A-Za-z0-9][A-Za-z0-9.-]*", label):
-        raise ValueError(f"版本格式无效，例如 {source_major_minor()}.xxx_bkk-LTS_r1")
+        raise ValueError(f"版本格式无效，例如 {source_major_minor()}.xxx_bkk-uni_pre1")
     return f"{placeholder}_bkk-{label}"
 
 

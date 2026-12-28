@@ -65,7 +65,7 @@ OUT_DIR=/path/to/out bash kr-build/pack.sh
 bash kr-build/set-version.sh
 ```
 
-模板默认读取 `Makefile` 主次版本号（如 `7.3.xxx_bkk-LTS_r1`），构建时自动替换真实版本号并追加短提交号（未提交改动追加 `-dirty`）。
+模板默认读取 `Makefile` 主次版本号（如 `7.3.xxx_bkk-uni_pre1`），构建时自动替换真实版本号并追加短提交号（未提交改动追加 `-dirty`）。
 
 ## 产物
 

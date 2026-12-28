@@ -29,7 +29,7 @@ else
             version=$(python3 "$KR_BUILD_DIR/version.py" "$template")
             break
         fi
-        printf '格式示例：%s.xxx_bkk-LTS_r1\n' "$mm" >&2
+        printf '格式示例：%s.xxx_bkk-uni_pre1\n' "$mm" >&2
     done
 fi
 release=$(python3 "$KR_BUILD_DIR/version.py" --release "$template")
