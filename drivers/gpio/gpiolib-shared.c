@@ -16,6 +16,7 @@
 #include <linux/list.h>
 #include <linux/lockdep.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/overflow.h>
@@ -789,9 +790,17 @@ static void gpio_shared_free_exclusive(void)
 	}
 }
 
+static bool gpio_shared_enable = true;
+core_param(gpio_shared, gpio_shared_enable, bool, 0444);
+
 static int __init gpio_shared_init(void)
 {
 	int ret;
+
+	if (!gpio_shared_enable) {
+		pr_info("shared GPIO proxy disabled via cmdline\n");
+		return 0;
+	}
 
 	/* Right now, we only support OF-based systems. */
 	ret = gpio_shared_of_scan();
