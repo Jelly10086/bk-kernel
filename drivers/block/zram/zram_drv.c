@@ -2436,6 +2436,9 @@ static int recompress_slot(struct zram *zram, unsigned long index,
 	unsigned int comp_len_new;
 	unsigned int class_index_old;
 	unsigned int class_index_new;
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+	u32 ac_time;
+#endif
 	void *src;
 	int ret = 0;
 
@@ -2521,7 +2524,13 @@ static int recompress_slot(struct zram *zram, unsigned long index,
 	zs_obj_write(zram->mem_pool, handle_new, zstrm->buffer, comp_len_new);
 	zcomp_stream_put(zstrm);
 
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+	ac_time = zram->table[index].attr.ac_time;
+#endif
 	slot_free(zram, index);
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+	zram->table[index].attr.ac_time = ac_time;
+#endif
 	set_slot_handle(zram, index, handle_new);
 	set_slot_size(zram, index, comp_len_new);
 	set_slot_comp_priority(zram, index, prio);
@@ -2676,7 +2685,7 @@ out:
 }
 
 #ifdef CONFIG_ZRAM_IDLE_RECOMPRESS
-static bool idle_recompress_enable;
+static bool idle_recompress_enable = true;
 static unsigned int idle_recompress_delay_s = 60;
 static int idle_recompress_max_temp_mc = 42000;
 static unsigned int idle_recompress_budget = 4096;
@@ -2850,7 +2859,7 @@ static const struct kernel_param_ops zram_idle_recomp_enable_ops = {
 module_param_cb(idle_recompress_enable, &zram_idle_recomp_enable_ops,
 		&idle_recompress_enable, 0644);
 MODULE_PARM_DESC(idle_recompress_enable,
-		 "Enable screen-off thermal-gated idle recompression (default 0)");
+		 "Enable screen-off thermal-gated idle recompression (default 1)");
 #endif /* CONFIG_ZRAM_IDLE_RECOMPRESS */
 #endif /* CONFIG_ZRAM_MULTI_COMP */
 
@@ -3053,6 +3062,29 @@ static void zram_reset_device(struct zram *zram)
 	reset_bdev(zram);
 }
 
+static bool zram_maybe_set_default_recomp(struct zram *zram)
+{
+#if defined(CONFIG_ZRAM_MULTI_COMP) && defined(CONFIG_ZRAM_IDLE_RECOMPRESS)
+	const char *alg;
+
+	if (zram->comp_algs[ZRAM_SECONDARY_COMP])
+		return false;
+
+	alg = zcomp_lookup_backend_name("zstd");
+	if (!alg)
+		return false;
+
+	if (zram->comp_algs[ZRAM_PRIMARY_COMP] &&
+	    !strcmp(zram->comp_algs[ZRAM_PRIMARY_COMP], alg))
+		return false;
+
+	comp_algorithm_set(zram, ZRAM_SECONDARY_COMP, alg);
+	return true;
+#else
+	return false;
+#endif
+}
+
 static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t len)
 {
@@ -3060,6 +3092,7 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 	u64 disksize;
 	struct zcomp *comp;
 	struct zram *zram = dev_to_zram(dev);
+	bool auto_recomp;
 	int err;
 	u32 prio;
 
@@ -3082,6 +3115,8 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 	if (!zram_meta_alloc(zram, disksize))
 		return -ENOMEM;
 
+	auto_recomp = zram_maybe_set_default_recomp(zram);
+
 	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
 		if (!zram->comp_algs[prio])
 			continue;
@@ -3090,6 +3125,12 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 				    &zram->params[prio],
 				    prio != ZRAM_PRIMARY_COMP);
 		if (IS_ERR(comp)) {
+			if (auto_recomp && prio == ZRAM_SECONDARY_COMP) {
+				pr_warn("Cannot initialise default secondary %s backend (%ld); continuing without it\n",
+					zram->comp_algs[prio], PTR_ERR(comp));
+				comp_algorithm_set(zram, prio, NULL);
+				continue;
+			}
 			pr_err("Cannot initialise %s compressing backend\n",
 			       zram->comp_algs[prio]);
 			err = PTR_ERR(comp);
@@ -3280,7 +3321,7 @@ static int zram_add(void)
 #endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	zram->wb_batch_size = 32;
-	zram->compressed_wb = false;
+	zram->compressed_wb = true;
 #endif
 
 	/* gendisk structure */
