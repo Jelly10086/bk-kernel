@@ -51,6 +51,26 @@ static void lz4hc_destroy(struct zcomp_ctx *ctx)
 	kfree(zctx);
 }
 
+static int lz4hc_create_dctx(struct zcomp_params *params, struct zcomp_ctx *ctx)
+{
+	struct lz4hc_ctx *zctx;
+
+	zctx = kzalloc_obj(*zctx);
+	if (!zctx)
+		return -ENOMEM;
+
+	ctx->context = zctx;
+	if (params->dict_sz != 0) {
+		zctx->dstrm = kzalloc_obj(*zctx->dstrm);
+		if (!zctx->dstrm) {
+			lz4hc_destroy(ctx);
+			return -ENOMEM;
+		}
+	}
+
+	return 0;
+}
+
 static int lz4hc_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 {
 	struct lz4hc_ctx *zctx;
@@ -135,6 +155,7 @@ const struct zcomp_ops backend_lz4hc = {
 	.compress	= lz4hc_compress,
 	.decompress	= lz4hc_decompress,
 	.create_ctx	= lz4hc_create,
+	.create_dctx	= lz4hc_create_dctx,
 	.destroy_ctx	= lz4hc_destroy,
 	.setup_params	= lz4hc_setup_params,
 	.release_params	= lz4hc_release_params,

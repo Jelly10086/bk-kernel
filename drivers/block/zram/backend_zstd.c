@@ -111,15 +111,49 @@ static void zstd_destroy(struct zcomp_ctx *ctx)
 	 */
 	if (zctx->cctx_mem)
 		vfree(zctx->cctx_mem);
-	else
+	else if (zctx->cctx)
 		zstd_free_cctx(zctx->cctx);
 
 	if (zctx->dctx_mem)
 		vfree(zctx->dctx_mem);
-	else
+	else if (zctx->dctx)
 		zstd_free_dctx(zctx->dctx);
 
 	kfree(zctx);
+}
+
+static int zstd_create_dctx(struct zcomp_params *params, struct zcomp_ctx *ctx)
+{
+	struct zstd_ctx *zctx;
+	size_t sz;
+
+	zctx = kzalloc_obj(*zctx);
+	if (!zctx)
+		return -ENOMEM;
+
+	ctx->context = zctx;
+	if (params->dict_sz == 0) {
+		sz = zstd_dctx_workspace_bound();
+		zctx->dctx_mem = vzalloc(sz);
+		if (!zctx->dctx_mem)
+			goto error;
+
+		zctx->dctx = zstd_init_dctx(zctx->dctx_mem, sz);
+		if (!zctx->dctx)
+			goto error;
+	} else {
+		struct zstd_params *zp = params->drv_data;
+
+		zctx->dctx = zstd_create_dctx_advanced(zp->custom_mem);
+		if (!zctx->dctx)
+			goto error;
+	}
+
+	return 0;
+
+error:
+	zstd_destroy(ctx);
+	return -EINVAL;
 }
 
 static int zstd_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
@@ -215,6 +249,7 @@ const struct zcomp_ops backend_zstd = {
 	.compress	= zstd_compress,
 	.decompress	= zstd_decompress,
 	.create_ctx	= zstd_create,
+	.create_dctx	= zstd_create_dctx,
 	.destroy_ctx	= zstd_destroy,
 	.setup_params	= zstd_setup_params,
 	.release_params	= zstd_release_params,

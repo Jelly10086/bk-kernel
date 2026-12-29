@@ -46,26 +46,42 @@ static const struct zcomp_ops *backends[] = {
 static void zcomp_strm_free(struct zcomp *comp, struct zcomp_strm *zstrm)
 {
 	comp->ops->destroy_ctx(&zstrm->ctx);
+	zstrm->ctx.context = NULL;
 	vfree(zstrm->local_copy);
+	zstrm->local_copy = NULL;
 	vfree(zstrm->buffer);
 	zstrm->buffer = NULL;
 }
 
-static int zcomp_strm_init(struct zcomp *comp, struct zcomp_strm *zstrm)
+static int zcomp_strm_init(struct zcomp *comp, struct zcomp_strm *zstrm,
+			   bool decode)
 {
 	int ret;
+
+	if (decode) {
+		if (comp->ops->create_dctx) {
+			ret = comp->ops->create_dctx(comp->params, &zstrm->ctx);
+			if (ret)
+				return ret;
+		}
+		zstrm->local_copy = vzalloc(PAGE_SIZE);
+		if (!zstrm->local_copy) {
+			zcomp_strm_free(comp, zstrm);
+			return -ENOMEM;
+		}
+		return 0;
+	}
 
 	ret = comp->ops->create_ctx(comp->params, &zstrm->ctx);
 	if (ret)
 		return ret;
 
-	zstrm->local_copy = vzalloc(PAGE_SIZE);
 	/*
 	 * allocate 2 pages. 1 for compressed data, plus 1 extra for the
 	 * case when compressed size is larger than the original one
 	 */
 	zstrm->buffer = vzalloc(2 * PAGE_SIZE);
-	if (!zstrm->buffer || !zstrm->local_copy) {
+	if (!zstrm->buffer) {
 		zcomp_strm_free(comp, zstrm);
 		return -ENOMEM;
 	}
@@ -139,6 +155,37 @@ void zcomp_stream_put(struct zcomp_strm *zstrm)
 	mutex_unlock(&zstrm->lock);
 }
 
+static struct zcomp_strm *try_get_dstream(struct zcomp *comp)
+{
+	unsigned int cpu, start = raw_smp_processor_id();
+
+	for_each_cpu_wrap(cpu, cpu_online_mask, start) {
+		struct zcomp_strm *zstrm = per_cpu_ptr(comp->dstream, cpu);
+
+		if (!mutex_trylock(&zstrm->lock))
+			continue;
+		if (likely(zstrm->local_copy))
+			return zstrm;
+		mutex_unlock(&zstrm->lock);
+	}
+	return NULL;
+}
+
+struct zcomp_strm *zcomp_dstream_get(struct zcomp *comp)
+{
+	struct zcomp_strm *zstrm;
+
+	wait_event(comp->dstream_wait, (zstrm = try_get_dstream(comp)));
+	return zstrm;
+}
+
+void zcomp_dstream_put(struct zcomp *comp, struct zcomp_strm *zstrm)
+{
+	mutex_unlock(&zstrm->lock);
+	if (wq_has_sleeper(&comp->dstream_wait))
+		wake_up(&comp->dstream_wait);
+}
+
 int zcomp_compress(struct zcomp *comp, struct zcomp_strm *zstrm,
 		   const void *src, unsigned int *dst_len)
 {
@@ -175,11 +222,20 @@ int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)
 {
 	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
 	struct zcomp_strm *zstrm = per_cpu_ptr(comp->stream, cpu);
+	struct zcomp_strm *dzstrm = per_cpu_ptr(comp->dstream, cpu);
 	int ret;
 
-	ret = zcomp_strm_init(comp, zstrm);
-	if (ret)
+	ret = zcomp_strm_init(comp, zstrm, false);
+	if (ret) {
 		pr_err("Can't allocate a compression stream\n");
+		return ret;
+	}
+
+	ret = zcomp_strm_init(comp, dzstrm, true);
+	if (ret) {
+		pr_err("Can't allocate a decompression stream\n");
+		zcomp_strm_free(comp, zstrm);
+	}
 	return ret;
 }
 
@@ -187,6 +243,11 @@ int zcomp_cpu_dead(unsigned int cpu, struct hlist_node *node)
 {
 	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
 	struct zcomp_strm *zstrm = per_cpu_ptr(comp->stream, cpu);
+	struct zcomp_strm *dzstrm = per_cpu_ptr(comp->dstream, cpu);
+
+	mutex_lock(&dzstrm->lock);
+	zcomp_strm_free(comp, dzstrm);
+	mutex_unlock(&dzstrm->lock);
 
 	mutex_lock(&zstrm->lock);
 	zcomp_strm_free(comp, zstrm);
@@ -199,16 +260,23 @@ static int zcomp_init(struct zcomp *comp, struct zcomp_params *params)
 	int ret, cpu;
 
 	comp->stream = alloc_percpu(struct zcomp_strm);
-	if (!comp->stream)
+	comp->dstream = alloc_percpu(struct zcomp_strm);
+	if (!comp->stream || !comp->dstream) {
+		free_percpu(comp->dstream);
+		free_percpu(comp->stream);
 		return -ENOMEM;
+	}
 
 	comp->params = params;
 	ret = comp->ops->setup_params(comp->params);
 	if (ret)
 		goto cleanup;
 
-	for_each_possible_cpu(cpu)
+	init_waitqueue_head(&comp->dstream_wait);
+	for_each_possible_cpu(cpu) {
 		mutex_init(&per_cpu_ptr(comp->stream, cpu)->lock);
+		mutex_init(&per_cpu_ptr(comp->dstream, cpu)->lock);
+	}
 
 	ret = cpuhp_state_add_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
 	if (ret < 0)
@@ -218,6 +286,7 @@ static int zcomp_init(struct zcomp *comp, struct zcomp_params *params)
 
 cleanup:
 	comp->ops->release_params(comp->params);
+	free_percpu(comp->dstream);
 	free_percpu(comp->stream);
 	return ret;
 }
@@ -226,6 +295,7 @@ void zcomp_destroy(struct zcomp *comp)
 {
 	cpuhp_state_remove_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
 	comp->ops->release_params(comp->params);
+	free_percpu(comp->dstream);
 	free_percpu(comp->stream);
 	kfree(comp);
 }

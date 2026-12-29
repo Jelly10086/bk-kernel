@@ -4,6 +4,7 @@
 #define _ZCOMP_H_
 
 #include <linux/mutex.h>
+#include <linux/wait.h>
 
 #define ZCOMP_PARAM_NOT_SET	INT_MIN
 
@@ -61,6 +62,8 @@ struct zcomp_ops {
 			  struct zcomp_req *req);
 
 	int (*create_ctx)(struct zcomp_params *params, struct zcomp_ctx *ctx);
+	/* Optional: if NULL, decompress is stateless and needs no ctx */
+	int (*create_dctx)(struct zcomp_params *params, struct zcomp_ctx *ctx);
 	void (*destroy_ctx)(struct zcomp_ctx *ctx);
 
 	int (*setup_params)(struct zcomp_params *params);
@@ -72,6 +75,8 @@ struct zcomp_ops {
 /* dynamic per-device compression frontend */
 struct zcomp {
 	struct zcomp_strm __percpu *stream;
+	struct zcomp_strm __percpu *dstream;
+	wait_queue_head_t dstream_wait;
 	const struct zcomp_ops *ops;
 	struct zcomp_params *params;
 	struct hlist_node node;
@@ -87,6 +92,8 @@ void zcomp_destroy(struct zcomp *comp);
 
 struct zcomp_strm *zcomp_stream_get(struct zcomp *comp);
 void zcomp_stream_put(struct zcomp_strm *zstrm);
+struct zcomp_strm *zcomp_dstream_get(struct zcomp *comp);
+void zcomp_dstream_put(struct zcomp *comp, struct zcomp_strm *zstrm);
 
 int zcomp_compress(struct zcomp *comp, struct zcomp_strm *zstrm,
 		   const void *src, unsigned int *dst_len);
